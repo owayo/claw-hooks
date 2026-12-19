@@ -36,19 +36,19 @@ endif
 
 ## 準備
 
-setup: ## ツールチェーン（mise）と依存関係を準備
+setup: ## Install the toolchain (mise) and dependencies
 	@if [ -n "$(MISE)" ]; then "$(MISE)" install; fi
 	$(RUN) cargo fetch $(CARGO_FLAGS)
 
 ## ビルド
 
-build: ## デバッグ用バイナリをビルド
+build: ## Build a debug binary
 	$(RUN) cargo build $(CARGO_FLAGS)
 
-release: ## リリース用バイナリをビルド
+release: ## Build a release binary
 	$(RUN) cargo build --release $(CARGO_FLAGS)
 
-run: ## デバッグ用バイナリを実行（引数は ARGS="..."）
+run: ## Run the debug binary (arguments via ARGS="...")
 	$(RUN) cargo run $(CARGO_FLAGS) -- $(ARGS)
 
 ## 検査
@@ -57,25 +57,25 @@ run: ## デバッグ用バイナリを実行（引数は ARGS="..."）
 # no-default-features（文字列フォールバックパーサー）の 2 構成で実行する。
 # フォールバックは別のパーサーなので、AST の検査だけでは検出漏れを見逃す。
 # 統合テストは共通の実行ファイルを使うため、異なる構成のビルドを別途並行実行しない。
-test: ## テストを実行（all-features の後に no-default-features）
+test: ## Run the tests
 	$(RUN) cargo test $(CARGO_FLAGS) --all-features
 	$(RUN) cargo test $(CARGO_FLAGS) --no-default-features
 
-lint: ## 両構成の clippy を実行（警告はエラー扱い）
+lint: ## Run clippy with warnings as errors
 	$(RUN) cargo clippy $(CARGO_FLAGS) --all-targets --all-features -- -D warnings
 	$(RUN) cargo clippy $(CARGO_FLAGS) --all-targets --no-default-features -- -D warnings
 
-fmt: ## コードを整形（ファイルを書き換える）
+fmt: ## Format the code (rewrites files)
 	$(RUN) cargo fmt --all
 
-fmt-check: ## 整形を検査（書き換えなし）
+fmt-check: ## Check the formatting (no changes)
 	$(RUN) cargo fmt --all -- --check
 
 # lint は両構成を検査する。唯一の機能 ast-parser がデフォルトなので、
 # デフォルト構成は all-features と同じになり、別の検査は不要。
-check: fmt-check lint ## 整形と lint を検査（書き換えなし）
+check: fmt-check lint ## Run fmt-check and lint (no changes)
 
-ci: check test ## CI と同じ検査を実行（書き換えなし）
+ci: check test ## Run the same checks as CI (no changes)
 
 ## インストール
 
@@ -83,20 +83,20 @@ ci: check test ## CI と同じ検査を実行（書き換えなし）
 # キャッシュするため、実行中または直前に実行したファイルへ上書きすると、次の起動で
 # SIGKILL（終了コード 137）になる。毎イベント起動する claw-hooks では特に発生しやすい。
 # 同じディレクトリに一時ファイルを置き、rename によって inode ごと入れ替える。
-install: release ## INSTALL_PATH にインストール（既定は /usr/local/bin）
+install: release ## Install the release binary to INSTALL_PATH (default /usr/local/bin)
 	@mkdir -p "$(INSTALL_PATH)"
 	cp "target/release/$(BINARY_NAME)" "$(INSTALL_PATH)/$(BINARY_NAME).new"
 	mv -f "$(INSTALL_PATH)/$(BINARY_NAME).new" "$(INSTALL_PATH)/$(BINARY_NAME)"
 
-uninstall: ## INSTALL_PATH のバイナリを削除
+uninstall: ## Remove the binary from INSTALL_PATH
 	rm -f "$(INSTALL_PATH)/$(BINARY_NAME)"
 
-clean: ## ビルド成果物を削除
+clean: ## Remove build artifacts
 	$(RUN) cargo clean
 
 ## ヘルプ
 
-help: ## このヘルプを表示
+help: ## Show this help
 	@echo "Development tasks for $(BINARY_NAME)"
 	@echo ""
 	@echo "Usage: make <target>"

@@ -148,16 +148,16 @@ cargo install --git https://github.com/owayo/claw-hooks --locked
 
 ### From GitHub Releases
 
-Download the archive for your platform from [Releases](https://github.com/owayo/claw-hooks/releases/latest), extract it, and put `claw-hooks` on your `PATH`. Each release also includes `SHA256SUMS` for checking the downloads.
+Download the archive for your platform from [Releases](https://github.com/owayo/claw-hooks/releases/latest), extract it, and put `claw-hooks` on your `PATH`. Each release also includes `SHA256SUMS-<version>.txt` for checking the downloads.
 
 | Platform | Archive |
 |---|---|
-| Linux (x86_64) | `claw-hooks-x86_64-unknown-linux-gnu.tar.gz` |
-| Linux (x86_64, musl) | `claw-hooks-x86_64-unknown-linux-musl.tar.gz` |
-| Linux (ARM64) | `claw-hooks-aarch64-unknown-linux-gnu.tar.gz` |
-| macOS (Intel) | `claw-hooks-x86_64-apple-darwin.tar.gz` |
-| macOS (Apple Silicon) | `claw-hooks-aarch64-apple-darwin.tar.gz` |
-| Windows (x86_64) | `claw-hooks-x86_64-pc-windows-msvc.zip` |
+| Linux (x86_64, GNU) | `claw-hooks-<version>-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux (x86_64, musl) | `claw-hooks-<version>-x86_64-unknown-linux-musl.tar.gz` |
+| Linux (ARM64, GNU) | `claw-hooks-<version>-aarch64-unknown-linux-gnu.tar.gz` |
+| Linux (ARM64, musl) | `claw-hooks-<version>-aarch64-unknown-linux-musl.tar.gz` |
+| macOS (Apple Silicon) | `claw-hooks-<version>-aarch64-apple-darwin.tar.gz` |
+| Windows (x86_64) | `claw-hooks-<version>-x86_64-pc-windows-msvc.zip` |
 
 On macOS, if you downloaded the archive with a browser, remove the quarantine attribute before running it: `xattr -d com.apple.quarantine claw-hooks`.
 

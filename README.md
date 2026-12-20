@@ -129,6 +129,12 @@ Then duplicate it per agent, per dangerous command, per formatter — and re-imp
 
 \* Lint/formatter output is automatically passed via `additionalContext` where the agent hook runtime supports it, enabling the agent to fix warnings. Windsurf has no equivalent JSON field, so post-edit diagnostics are delivered as exit code 2 with the body on stderr — per the official spec only `pre_*` hooks can block, so this surfaces the diagnostics to the agent without reverting the edit (and to the user as well when `show_output` is `true`).
 
+## Requirements
+
+Release binaries are available for macOS (Apple Silicon), Linux (x86_64, ARM64), and Windows (x64). Install any external commands named in your hooks.
+
+See the [development guide](docs/development.md) for build and test instructions.
+
 ## Installation
 
 <!-- standard:install:start -->
@@ -273,37 +279,6 @@ Every setting and its default, the project merge rules, staged and session-scope
 | Metric | Value |
 |--------|-------|
 | Startup time | <10ms |
-
-## Development
-
-<!-- standard:dev:start -->
-Requires [mise](https://mise.jdx.dev/). Tool versions are pinned in `mise.toml`.
-
-```bash
-make setup   # Install the toolchain (mise) and dependencies
-make ci      # Run the same checks as CI (no changes)
-```
-
-| Command | Description |
-|---|---|
-| `make setup` | Install the toolchain (mise) and dependencies |
-| `make build` | Build a debug binary |
-| `make release` | Build a release binary |
-| `make run` | Run the debug binary (arguments via ARGS="...") |
-| `make test` | Run the tests |
-| `make lint` | Run clippy with warnings as errors |
-| `make fmt` | Format the code (rewrites files) |
-| `make fmt-check` | Check the formatting (no changes) |
-| `make check` | Run fmt-check and lint (no changes) |
-| `make ci` | Run the same checks as CI (no changes) |
-| `make install` | Install the release binary to INSTALL_PATH (default /usr/local/bin) |
-| `make uninstall` | Remove the binary from INSTALL_PATH |
-| `make clean` | Remove build artifacts |
-
-Run `make` to list every target. Releases are published from GitHub Actions (**Actions → Release → Run workflow**).
-<!-- standard:dev:end -->
-
-`make test` and `make lint` run in two configurations, with all features (the tree-sitter AST parser) and with `--no-default-features` (the string fallback parser), because the fallback build has a parser of its own.
 
 ## License
 

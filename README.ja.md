@@ -129,6 +129,12 @@ sys.exit(0)
 
 \* lint/フォーマッターの出力は、対応するフックランタイムでは `additionalContext` 経由で自動送信され、エージェントが警告を修正できます。Windsurf には相当する JSON フィールドが無いため、保存後の診断は終了コード 2 + stderr 本文で渡します。公式仕様ではブロックできるのは `pre_*` フックだけなので、この経路は編集を巻き戻さずに診断だけをエージェントへ届けます（`show_output` が `true` ならユーザーにも表示されます）。
 
+## 動作環境
+
+配布対象は macOS (Apple Silicon)、Linux (x86_64, ARM64)、Windows (x64) です。フックで指定する外部コマンドも用意してください。
+
+ビルドとテストの手順は[開発ガイド](docs/development.ja.md)にあります。
+
 ## インストール
 
 <!-- standard:install:start -->
@@ -148,16 +154,16 @@ cargo install --git https://github.com/owayo/claw-hooks --locked
 
 ### GitHub Releases から
 
-[Releases](https://github.com/owayo/claw-hooks/releases/latest) から自分の環境のアーカイブを取得して展開し、`claw-hooks` を `PATH` の通った場所に置きます。各リリースには、取得したファイルを確かめるための `SHA256SUMS-<版>.txt` も添付しています。
+[Releases](https://github.com/owayo/claw-hooks/releases/latest) から自分の環境のアーカイブを取得して展開し、`claw-hooks` を `PATH` の通った場所に置きます。各リリースには、取得したファイルを確かめるための `SHA256SUMS-<バージョン>.txt` も添付しています。
 
 | プラットフォーム | ファイル |
 |---|---|
-| Linux (x86_64, GNU) | `claw-hooks-<版>-x86_64-unknown-linux-gnu.tar.gz` |
-| Linux (x86_64, musl) | `claw-hooks-<版>-x86_64-unknown-linux-musl.tar.gz` |
-| Linux (ARM64, GNU) | `claw-hooks-<版>-aarch64-unknown-linux-gnu.tar.gz` |
-| Linux (ARM64, musl) | `claw-hooks-<版>-aarch64-unknown-linux-musl.tar.gz` |
-| macOS (Apple Silicon) | `claw-hooks-<版>-aarch64-apple-darwin.tar.gz` |
-| Windows (x86_64) | `claw-hooks-<版>-x86_64-pc-windows-msvc.zip` |
+| Linux (x86_64, GNU) | `claw-hooks-<バージョン>-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux (x86_64, musl) | `claw-hooks-<バージョン>-x86_64-unknown-linux-musl.tar.gz` |
+| Linux (ARM64, GNU) | `claw-hooks-<バージョン>-aarch64-unknown-linux-gnu.tar.gz` |
+| Linux (ARM64, musl) | `claw-hooks-<バージョン>-aarch64-unknown-linux-musl.tar.gz` |
+| macOS (Apple Silicon) | `claw-hooks-<バージョン>-aarch64-apple-darwin.tar.gz` |
+| Windows (x86_64) | `claw-hooks-<バージョン>-x86_64-pc-windows-msvc.zip` |
 
 macOS でブラウザから取得した場合は、実行の前に隔離属性を外します: `xattr -d com.apple.quarantine claw-hooks`。
 
@@ -273,37 +279,6 @@ condition = { file_exists = "Cargo.toml" }
 | 項目 | 値 |
 |------|-----|
 | 起動時間 | 10ms未満 |
-
-## 開発
-
-<!-- standard:dev:start -->
-[mise](https://mise.jdx.dev/) が必要です。ツールの版は `mise.toml` で固定しています。
-
-```bash
-make setup   # ツールチェーン (mise) と依存を取得する
-make ci      # CI と同じ検査 (書き換えない)
-```
-
-| コマンド | 説明 |
-|---|---|
-| `make setup` | ツールチェーン (mise) と依存を取得する |
-| `make build` | デバッグ版をビルドする |
-| `make release` | リリース版をビルドする |
-| `make run` | デバッグ版を実行する (引数は ARGS="...") |
-| `make test` | テストを実行する |
-| `make lint` | clippy を警告ゼロで通す |
-| `make fmt` | コードを整形する (書き換える) |
-| `make fmt-check` | 整形済みかを確かめる (書き換えない) |
-| `make check` | 整形と静的検査 (書き換えない) |
-| `make ci` | CI と同じ検査 (書き換えない) |
-| `make install` | リリース版を INSTALL_PATH (既定 /usr/local/bin) に入れる |
-| `make uninstall` | INSTALL_PATH から取り除く |
-| `make clean` | ビルド成果物を消す |
-
-`make` でターゲットの一覧を表示します。リリースは GitHub Actions で行います (**Actions → Release → Run workflow**)。
-<!-- standard:dev:end -->
-
-`make test` と `make lint` は、全 feature（tree-sitter の AST パーサー）と `--no-default-features`（文字列のフォールバックパーサー）の 2 構成で回します。フォールバックのビルドは別のパーサーを使うためです。
 
 ## ライセンス
 

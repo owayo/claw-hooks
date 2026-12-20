@@ -189,7 +189,7 @@ make run ARGS="version"  # Show version
 ### Claude Code
 - `Monitor` 自身の入力が届く広い matcher でも、シェル用の `command` は Bash に写して同じフィルターへ渡す。`ws` のみの WebSocket 監視と実行後イベントは管轄外として素通しする。`command` と `ws` が両方ある入力は command を検査し、command が空・型違いならフェイルクローズド。
 - Primary development agent
-- Uses CLAUDE.md (symlink to AGENTS.md) for instructions
+- Read `AGENTS.md` for project instructions.
 - Format: `--format claude` (default)
 - **matcher は `Bash|PowerShell` を使う**。公式仕様は「シェルコマンドを検査するフックは両方にマッチさせること」「Windows で Git Bash が無い環境では PowerShell ツールが自動で有効化され、Claude Code は Bash ツールを登録すらしない」「`Bash` だけにマッチするフックはそこでは一度も発火しない」と明記している。`PowerShell` の `tool_input` は `Bash` と同一形状（`command` / `description` / `timeout` / `run_in_background`）なので、claw-hooks は両方を `ToolInput::Bash` にマップして同じフィルターを通す
 - PreToolUse Allow: `{}`（判定を返さない = 異議なし。公式仕様では `permissionDecision: "allow"` は「権限プロンプトをスキップする」意味で、exit 0 かつ判定なしが「通常の権限フローが適用される」を意味する。claw-hooks はブロックしなかったコマンドを自動承認しない — Architecture Decisions の Deny-Only Policy 参照）

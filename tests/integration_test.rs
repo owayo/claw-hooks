@@ -2911,6 +2911,50 @@ fn test_windsurf_post_write_code_stays_silent_without_findings() {
     assert_eq!(stdout.trim(), "{}");
 }
 
+#[cfg(unix)]
+#[test]
+fn test_post_edit_runs_only_for_successful_writes() {
+    // 失敗時も対象パスは届く。stdout が常に空オブジェクトの形式でも副作用を確かめる。
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_temp_config(
+        &dir,
+        "[extension_hooks]\n\".rs\" = [\"touch {file}.checked\"]\n",
+    );
+    for format in ["claude", "agy"] {
+        let target = dir.path().join(format!("{format}.rs"));
+        std::fs::write(&target, "fn main() {}").unwrap();
+        let marker = target.with_extension("rs.checked");
+        for success in [false, true] {
+            let input = if format == "claude" {
+                serde_json::json!({
+                    "hook_event_name": "PostToolUse",
+                    "tool_name": "Edit",
+                    "tool_input": {"file_path": target},
+                    "tool_response": if success {
+                        serde_json::json!({"filePath": target})
+                    } else {
+                        serde_json::json!("Edit failed")
+                    }
+                })
+            } else {
+                serde_json::json!({
+                    "toolCall": {"name": "replace_file_content", "args": {"TargetFile": target}},
+                    "error": if success { "" } else { "No match" }
+                })
+            };
+            let (stdout, stderr, code) = run_hook_with_config_format_and_event(
+                &input.to_string(),
+                format,
+                &config,
+                (format == "agy").then_some("PostToolUse"),
+            );
+            assert_eq!(code, 0, "{format}: {stderr}");
+            assert_eq!(stdout.trim(), "{}", "{format}: {stderr}");
+            assert_eq!(marker.exists(), success, "{format}: {input}");
+        }
+    }
+}
+
 #[test]
 fn test_notebook_edit_triggers_extension_hooks() {
     // NotebookEdit のファイルパスは `notebook_path` に入る。これを読まないと

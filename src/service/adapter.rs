@@ -7,6 +7,7 @@
 //! - Antigravity CLI
 //! - Codex CLI
 //! - Grok CLI
+//! - Devin CLI / Devin Local
 
 use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
@@ -866,6 +867,22 @@ impl FormatAdapter {
         // 未対応イベント（StopFailure, PreCompact, PermissionRequest 等）は claw-hooks の
         // スコープ外なのでパススルーで Allow を返す（Cursor/Codex/Antigravity と同じ方針）。
         let event = claude_compatible_event(&raw_event);
+        // 管理設定の PostToolUse には失敗した編集も届く。組み込みの編集ツールでは
+        // 成功時の結果はオブジェクト、失敗時の結果はエラー文字列。本文はログに残さない。
+        if event == HookEvent::AfterFileEdit
+            && matches!(
+                claude_input.tool_name.as_deref(),
+                Some("Write" | "Edit" | "MultiEdit" | "NotebookEdit")
+            )
+            && raw["tool_response"].as_str().is_some_and(|s| !s.is_empty())
+        {
+            return Ok(HookInput {
+                event: HookEvent::Passthrough,
+                tool_name: raw_event,
+                tool_input: crate::domain::ToolInput::Other(serde_json::Value::Null),
+                session_id: claude_input.session_id,
+            });
+        }
         if event == HookEvent::Passthrough {
             debug!(
                 agent = self.format.label(),
@@ -2269,56 +2286,48 @@ impl FormatAdapter {
     }
 
     fn extract_apply_patch_paths(command: &str) -> Vec<String> {
-        let mut paths = Vec::new();
-        let mut last_replaceable_index = None;
+        // パッチ全体が適用された後にフックが動く。途中で更新しても、最後に削除・移動した
+        // パスには実行しない。空いた位置を詰めず、他のファイルの順序と添字を保つ。
+        let mut paths: Vec<Option<&str>> = Vec::new();
+        let mut positions = std::collections::HashMap::new();
+        let mut last_path = None;
 
         for line in command.lines() {
-            let line = line.trim_end_matches('\r');
             if let Some(path) = line
                 .strip_prefix("*** Add File: ")
                 .or_else(|| line.strip_prefix("*** Update File: "))
             {
-                last_replaceable_index = Self::push_unique_apply_patch_path(&mut paths, path);
+                let path = path.trim();
+                last_path = (!path.is_empty()).then_some(path);
+                if let Some(path) = last_path {
+                    positions.entry(path).or_insert_with(|| {
+                        paths.push(Some(path));
+                        paths.len() - 1
+                    });
+                }
             } else if let Some(path) = line.strip_prefix("*** Move to: ") {
                 let path = path.trim();
-                if path.is_empty() {
-                    last_replaceable_index = None;
-                    continue;
+                if let Some(source) = last_path.take()
+                    && !path.is_empty()
+                    && let Some(index) = positions.remove(source)
+                {
+                    paths[index] = None;
+                    positions.entry(path).or_insert_with(|| {
+                        paths[index] = Some(path);
+                        index
+                    });
                 }
-
-                if let Some(index) = last_replaceable_index.take() {
-                    if let Some(existing_index) = paths.iter().position(|existing| existing == path)
-                    {
-                        if existing_index != index {
-                            paths.remove(index);
-                        }
-                    } else if let Some(existing) = paths.get_mut(index) {
-                        *existing = path.to_string();
-                    }
-                } else {
-                    Self::push_unique_apply_patch_path(&mut paths, path);
+            } else if let Some(path) = line.strip_prefix("*** Delete File: ") {
+                if let Some(index) = positions.remove(path.trim()) {
+                    paths[index] = None;
                 }
-            } else if line.strip_prefix("*** Delete File: ").is_some() || line.starts_with("*** ") {
-                // 削除対象には保存後フックを実行できない。その他の patch 制御行で rename 候補を閉じる。
-                last_replaceable_index = None;
+                last_path = None;
+            } else if line.starts_with("*** ") {
+                last_path = None;
             }
         }
 
-        paths
-    }
-
-    fn push_unique_apply_patch_path(paths: &mut Vec<String>, path: &str) -> Option<usize> {
-        let path = path.trim();
-        if path.is_empty() {
-            return None;
-        }
-
-        if let Some(index) = paths.iter().position(|existing| existing == path) {
-            Some(index)
-        } else {
-            paths.push(path.to_string());
-            Some(paths.len() - 1)
-        }
+        paths.into_iter().flatten().map(str::to_owned).collect()
     }
 }
 
@@ -2628,7 +2637,12 @@ impl FormatAdapter {
             "write_to_file" | "replace_file_content" | "multi_replace_file_content"
         );
 
-        if let (true, Some(file_path)) = (is_file_edit_tool, target_file) {
+        // PostToolUse は失敗時にも発火する。成功時の error は空文字列または省略。
+        let failed = raw["error"].as_str().is_some_and(|error| !error.is_empty());
+        if is_file_edit_tool
+            && !failed
+            && let Some(file_path) = target_file
+        {
             debug!(
                 agent = self.format.label(),
                 raw_event = "PostToolUse",
@@ -5115,6 +5129,26 @@ mod tests {
             "*** Begin Patch\n*** Update File: src/old.rs\n*** Move to: src/new.rs\n@@\n old\n new\n*** Delete File: src/deleted.rs\n*** End Patch\n",
         );
         assert_eq!(paths, vec!["src/new.rs"]);
+    }
+
+    #[test]
+    fn test_patch_excludes_paths_deleted_after_edit_or_move() {
+        // 同じパッチで消したファイルを、保存後フックが再作成してはいけない。
+        let paths = FormatAdapter::extract_apply_patch_paths(
+            "*** Begin Patch\n*** Update File: a.rs\n*** Update File: b.rs\n\
+             *** Move to: c.rs\n*** Delete File: a.rs\n*** Delete File: c.rs\n*** End Patch\n",
+        );
+        assert!(paths.is_empty());
+    }
+
+    #[test]
+    fn test_patch_preserves_order_and_runs_once_per_remaining_path() {
+        let paths = FormatAdapter::extract_apply_patch_paths(
+            "*** Begin Patch\r\n*** Update File: a.rs\r\n*** Delete File: a.rs\r\n\
+             *** Add File: 日本 語.rs\r\n*** Add File: a.rs\r\n*** Update File: a.rs\r\n\
+             *** Update File: b.rs\r\n*** Move to: a.rs\r\n*** End Patch\r\n",
+        );
+        assert_eq!(paths, ["日本 語.rs", "a.rs"]);
     }
 
     #[test]

@@ -79,6 +79,8 @@ Claude Code公式フック仕様を使用:
 
 処理対象のフックイベント: `PreToolUse`、`PreSkillShellCommand`、`PostToolUse`、`Stop`、`SubagentStart`、`SubagentStop`。claw-hooks のスコープ外である既知のライフサイクルイベント（`Notification`、`PermissionRequest`、`UserPromptSubmit`、`SessionStart`、`SessionEnd` 等）は判定を返さずパススルーします。
 
+Claude Code の管理設定では、[失敗した呼び出しでも PostToolUse が届く](https://code.claude.com/docs/en/hooks#posttooluse-input)ことがあります。`Write`、`Edit`、`MultiEdit`、`NotebookEdit` の `tool_response` が空でない文字列なら、エラーとして拡張子フックを実行せず `{}` を返します。結果がオブジェクトの場合や省略された場合は通常どおり処理します。
+
 `PreSkillShellCommand` は、スキルやスラッシュコマンドが読み込み時に埋め込むシェルコマンドの実行前に発火します。`tool_name` と `tool_input.command` は `PreToolUse` と同じ形で、同じフィルターとコマンドフックの判定器で検査します。このイベントで Claude Code が受け付けるのは拒否だけなので、判定器の補足は捨てます。
 
 Claude の `Stop` では `stop_hook_active` が必須です。欠落または型不正なら壊れたペイロードとして扱い、stop hook を実行せずセッションの停止を許可します（`{}` + exit `0`）。読み取れないガードを `false` とみなすと stop hook が実行され、報告対象フックの失敗によって `Stop` が無限に再発火し得るためです。
@@ -151,11 +153,11 @@ Antigravity の公式ペイロードにはイベント名フィールドが無�
 | `toolCall` の無い `stepIdx`、または invocation 固有フィールド | n/a | PostToolUse / invocation のパススルー allow（claw-hooks のスコープ外） |
 | `executionNum` / `terminationReason` / `fullyIdle` | n/a | Stop |
 
-> **拡張子フック**: Antigravity の `PostToolUse` は `toolCall`（`name` と `args`）を含むため、`write_to_file` / `replace_file_content` / `multi_replace_file_content` の `args.TargetFile` から編集対象を復元できます。hook エントリに `--event PostToolUse` を付けてください（ペイロードは `PreToolUse` と形状が同一のため、未指定だと `PreToolUse` と推定され保存後フックが動きません）。公式仕様の出力は `{}` 固定なので formatter/linter は実行されますが診断は返せません。lint の本文が必要な場合は Stop hooks で回して `"decision":"continue"` で再投入してください。`run_command` の `PostToolUse` はパススルーします（コマンドは実行済みで、事後のブロックは不可能かつ無意味なため）。出力 JSON は [入出力リファレンス](#入出力リファレンス) を参照。明示名を持つ未対応イベントは allow でパススルーし、イベントを判別できない名前なしペイロードは安全な応答形式を選べないためフェイルクローズドになります。
+> **拡張子フック**: Antigravity の `PostToolUse` は `toolCall`（`name` と `args`）を含むため、`write_to_file` / `replace_file_content` / `multi_replace_file_content` の `args.TargetFile` から編集対象を復元できます。hook エントリに `--event PostToolUse` を付けてください（ペイロードは `PreToolUse` と形状が同一のため、未指定だと `PreToolUse` と推定され保存後フックが動きません）。公式仕様の出力は `{}` 固定なので formatter/linter は実行されますが診断は返せません。lint の本文が必要な場合は Stop hooks で回して `"decision":"continue"` で再投入してください。`run_command` の `PostToolUse` はパススルーします（コマンドは実行済みで、事後のブロックは不可能かつ無意味なため）。出力 JSON は [入出力リファレンス](#入出力リファレンス) を参照。明示名を持つ未対応イベントは allow でパススルーし、イベントを判別できない名前なしペイロードは安全な応答形式を選べないためフェイルクローズドになります。 [`error`](https://antigravity.google/docs/hooks#posttooluse) が空でない文字列なら、編集に失敗したため実行を見送ります。空文字列または省略なら通常どおり実行します。
 
 ### Codex CLI (`--format codex`)
 
-`hook_event_name` + `tool_name` + `tool_input` の標準スキーマ。`apply_patch` の `tool_input.command` から `*** Add/Update/Move to File:` ヘッダを抽出して拡張子フックを駆動します（削除のみの patch はスキップ）。
+Codex はパッチ本文を `tool_input.command` に入れます。Codex、Grok、Devin の `apply_patch` は共通の処理で追加・更新されたパスを 1 回ずつ抽出します。`*** Move to:` では移動先に置き換え、`*** Delete File:` では同じパッチ内で先に編集したパスも対象から外します。削除後に再度追加したパスは対象に戻ります。
 
 検証対象は claw-hooks が実際に読むフィールドだけです: イベント名、`tool_name` / `tool_input`（および `Bash` の `tool_input.command`、`apply_patch` の patch 本文）、`Stop` の `stop_hook_active`。公式ドキュメントの `session_id` / `cwd` / `model` / `transcript_path` / `turn_id` / `permission_mode` は「通常使うことになる共通フィールド」の紹介であって厳密なスキーマではなく（公式の `SessionEnd` 実例ペイロードには `model` がありません）、これらを必須にすると 1 フィールドの欠落で全フック呼び出しがフェイルクローズドに倒れてしまいます。スコープ外のパススルーイベントは一切検証しません。
 

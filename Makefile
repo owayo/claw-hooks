@@ -53,9 +53,8 @@ run: ## Run the debug binary (arguments via ARGS="...")
 
 ## 検査
 
-# テストと clippy は all-features（tree-sitter の AST パーサー）と
-# no-default-features（文字列フォールバックパーサー）の 2 構成で実行する。
-# フォールバックは別のパーサーなので、AST の検査だけでは検出漏れを見逃す。
+# テストと clippy は構文木との照合あり・なしの 2 構成で実行する。
+# コマンドの抽出は共通だが、判定器に渡る解析の確度が変わる。
 # 統合テストは共通の実行ファイルを使うため、異なる構成のビルドを別途並行実行しない。
 test: ## Run the tests
 	$(RUN) cargo test $(CARGO_FLAGS) --all-features

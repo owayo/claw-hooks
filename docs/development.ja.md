@@ -31,6 +31,6 @@ make ci      # CI と同じ検査 (書き換えない)
 `make` でターゲットの一覧を表示します。リリースは GitHub Actions で行います (**Actions → Release → Run workflow**)。
 <!-- standard:dev:end -->
 
-`make test` と `make lint` は、全 feature（tree-sitter の AST パーサー）と `--no-default-features`（文字列のフォールバックパーサー）の 2 構成で回します。フォールバックのビルドは別のパーサーを使うためです。
+`make test` と `make lint` は `--all-features` と `--no-default-features` の 2 構成で実行します。字句解析と呼び出しの抽出は共通です。既定のビルドでは tree-sitter-bash の構文木とも照合します。照合を省く構成では、判定器に渡す解析の確度が `complete` から `uncertain` に変わります。コマンド検出を変更したときは両構成で確認します。
 
 重要な設計判断とその理由は、[設計判断の一覧（英語）](adr/README.md)にあります。

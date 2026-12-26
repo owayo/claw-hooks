@@ -48,16 +48,16 @@ pub fn truncate_output(output: &str, max_length: usize) -> String {
 /// 出力が多く、等分すると 1 つあたりが短くなりすぎるときは、先頭から読める数だけを残し、
 /// 省いた数を末尾に書く。
 pub fn join_tool_outputs(outputs: &[String], separator: &str, budget: Option<usize>) -> String {
+    // 残りが無ければ、全文を連結・正規化する必要もない。
+    if budget == Some(0) {
+        return String::new();
+    }
     let joined = normalize_lint_output(&outputs.join(separator));
     let Some(budget) = budget else {
         return joined;
     };
     if joined.chars().count() <= budget {
         return joined;
-    }
-    // `truncate_output` は 0 を無制限と読むので、残りが無いことはここで扱う。
-    if budget == 0 {
-        return String::new();
     }
 
     let mut outputs: Vec<String> = outputs
@@ -67,34 +67,38 @@ pub fn join_tool_outputs(outputs: &[String], separator: &str, budget: Option<usi
     let mut lengths: Vec<usize> = outputs.iter().map(|o| o.chars().count()).collect();
     let separator_length = separator.chars().count();
     let total = outputs.len();
-    let omission_note = |omitted: usize| format!("... (and {omitted} more outputs omitted)");
-    let note_length = separator_length + omission_note(total).chars().count();
-
-    // 先頭から `count` 個を、短い出力は全文・長い出力は最低限の長さで並べたときの文字数。
-    let least_length = |count: usize| {
-        lengths[..count]
-            .iter()
-            .map(|&length| length.min(MIN_SHARED_OUTPUT_LENGTH))
-            .sum::<usize>()
-            + separator_length * count.saturating_sub(1)
-    };
-    let shown = if least_length(total) <= budget {
-        total
-    } else if let Some(count) = (1..total)
-        .rev()
-        .find(|&count| least_length(count) + note_length <= budget)
-    {
-        count
-    } else {
-        // 上限が小さく、分けると何も読めない。従来どおり全体の先頭だけを残す。
-        return truncate_output(&joined, budget);
-    };
+    // 末尾を 1 件外すたびに先頭から合計し直すと、ファイル数の二乗に比例する。
+    // 最低限の文字数から外した分だけを引き、省略件数の桁数も実際の表示に合わせる。
+    let mut minimum = lengths
+        .iter()
+        .map(|&n| n.min(MIN_SHARED_OUTPUT_LENGTH))
+        .sum::<usize>()
+        + separator_length * (total - 1);
+    let mut shown = total;
+    let mut note = None;
+    if minimum > budget {
+        loop {
+            shown -= 1;
+            if shown == 0 {
+                // 先頭 1 件と省略表示すら入らなければ、全体の先頭だけを残す。
+                return truncate_output(&joined, budget);
+            }
+            minimum -= lengths[shown].min(MIN_SHARED_OUTPUT_LENGTH) + separator_length;
+            if minimum <= budget {
+                let text = format!("... (and {} more outputs omitted)", total - shown);
+                if minimum + separator_length + text.chars().count() <= budget {
+                    note = Some(text);
+                    break;
+                }
+            }
+        }
+    }
     outputs.truncate(shown);
     lengths.truncate(shown);
 
     let mut remaining = budget - separator_length * (shown - 1);
-    if shown < total {
-        remaining -= note_length;
+    if let Some(text) = &note {
+        remaining -= separator_length + text.chars().count();
     }
     // 短い出力から順に割り当て、使い切らなかった分を後の（より長い）出力へ回す。
     let mut order: Vec<usize> = (0..shown).collect();
@@ -106,8 +110,8 @@ pub fn join_tool_outputs(outputs: &[String], separator: &str, budget: Option<usi
             outputs[index] = truncate_output(&outputs[index], share);
         }
     }
-    if shown < total {
-        outputs.push(omission_note(total - shown));
+    if let Some(text) = note {
+        outputs.push(text);
     }
     outputs.join(separator)
 }
@@ -905,10 +909,7 @@ fn collapse_repeated_chars(input: &str) -> String {
     let mut leading_whitespace_only = true;
     while let Some(c) = chars.next() {
         let at_line_start = leading_whitespace_only;
-        let prev_is_alphanumeric = result
-            .chars()
-            .next_back()
-            .is_some_and(char::is_alphanumeric);
+        let prev = result.chars().next_back();
         result.push(c);
         if !c.is_whitespace() {
             leading_whitespace_only = false;
@@ -926,16 +927,21 @@ fn collapse_repeated_chars(input: &str) -> String {
             // `collapse_repeated_chars_outside_source_body` の保護対象外なので、
             // ここで判定しないとエージェントが存在しない識別子を前提に修正を書く。
             let underscore_in_identifier = c == '_'
-                && (prev_is_alphanumeric || chars.peek().is_some_and(|n| n.is_alphanumeric()));
+                && (prev.is_some_and(char::is_alphanumeric)
+                    || chars.peek().is_some_and(|n| n.is_alphanumeric()));
+            // Go の「./...」は再帰的なパッケージ指定。「./.」にすると対象が変わる。
+            let dots_in_path = c == '.'
+                && (matches!(prev, Some('/' | '\\')) || matches!(chars.peek(), Some('/' | '\\')));
             // `-->` → `->` は rustc/clippy の位置マーカー圧縮が目的で、これは
             // 行頭（インデントを除く）にしか現れない。位置を問わずに当てると、
             // diff 行に含まれるソースコードの `<!-- note -->` を `<!-- note ->` に
             // 壊す。4 連以上（`text ---->`）は下の一般ルールが引き続き圧縮する。
             let location_marker =
                 c == '-' && count >= 2 && at_line_start && chars.peek() == Some(&'>');
-            let should_collapse = (count >= 4 && !underscore_in_identifier)
-                || (c == '.' && count >= 3 && chars.peek().is_none())
-                || location_marker;
+            let should_collapse = !dots_in_path
+                && ((count >= 4 && !underscore_in_identifier)
+                    || (c == '.' && count >= 3 && chars.peek().is_none())
+                    || location_marker);
             if !should_collapse {
                 for _ in 1..count {
                     result.push(c);
@@ -1396,6 +1402,14 @@ mod tests {
         ] {
             assert_eq!(normalize_lint_output(input), input);
         }
+    }
+
+    #[test]
+    fn test_normalize_preserves_path_dots_alongside_progress() {
+        let input = "Building...\nhint: go test ./...\ncheck .\\...\nfile: src/..../lib.rs";
+        let expected = "Building.\nhint: go test ./...\ncheck .\\...\nfile: src/..../lib.rs";
+        assert_eq!(normalize_lint_output(input), expected);
+        assert_eq!(normalize_lint_output(expected), expected);
     }
 
     #[test]
@@ -2291,6 +2305,20 @@ mod tests {
         for section in result.split("\n[tool").take(4) {
             assert!(section.chars().count() >= MIN_SHARED_OUTPUT_LENGTH - "\n[tool".len());
         }
+    }
+
+    #[test]
+    fn test_join_tool_outputs_reserves_only_the_displayed_omission_count() {
+        // 全 10 件でも、省略するのは 9 件。ちょうど入る省略表示を桁数の差で落とさない。
+        let items = vec!["語".repeat(500); 10];
+        let note = "\n... (and 9 more outputs omitted)";
+        let limit = MIN_SHARED_OUTPUT_LENGTH + note.chars().count();
+        let expected = truncate_output(&items[0], MIN_SHARED_OUTPUT_LENGTH) + note;
+        assert_eq!(join_tool_outputs(&items, "\n", Some(limit)), expected);
+        assert_eq!(
+            join_tool_outputs(&items, "\n", Some(limit - 1)),
+            truncate_output(&items[0], limit - 1)
+        );
     }
 
     #[test]

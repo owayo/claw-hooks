@@ -17,7 +17,9 @@ dd_block_message = "🚫 dd command blocked for safety."
 
 # Debug logging
 debug = false
-# log_path = "~/.config/claw-hooks/logs"  # default: same directory as config.toml
+# log_path = "~/.config/claw-hooks/logs"  # defaults to the logs/ subdirectory beside the config file
+# At startup, debug logging removes regular files named claw-hooks.YYYY-MM-DD
+# whose last modification was over 48 hours ago. Keep that name pattern for daily logs.
 # A leading "~" is expanded to the home directory. A relative path would otherwise be
 # resolved against the hook process's working directory, i.e. the repository being edited.
 # Debug logs record hook event summaries and executable basenames only. Hook arguments,

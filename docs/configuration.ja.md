@@ -17,7 +17,9 @@ dd_block_message = "🚫 dd command blocked for safety."
 
 # デバッグログ
 debug = false
-# log_path = "~/.config/claw-hooks/logs"  # デフォルト: config.tomlと同じディレクトリ
+# log_path = "~/.config/claw-hooks/logs"  # 既定では設定ファイルのあるディレクトリの logs/ を使う
+# デバッグログの初期化時に、最終更新から 48 時間を過ぎた claw-hooks.YYYY-MM-DD 形式の
+# 通常ファイルを削除します。この形式の名前は日次ログ専用にしてください。
 # 先頭の "~" はホームディレクトリへ展開されます。展開しない相対パスはフックプロセスの
 # 作業ディレクトリ（= 編集中のリポジトリ）を基準に解決されてしまうためです。
 # デバッグログにはフックイベントの概要と実行ファイルの basename のみを記録します。

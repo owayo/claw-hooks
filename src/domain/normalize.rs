@@ -8,6 +8,10 @@ use std::collections::HashSet;
 /// デフォルトの出力最大長（文字数）。
 pub const DEFAULT_OUTPUT_MAX_LENGTH: usize = 1000;
 
+/// 複数のツールの出力を分け合うとき、1 つの出力に最低限割り当てる文字数。
+/// lint の指摘 1 件（見出し・位置・ソースの抜粋）がおおむね読める長さ。
+const MIN_SHARED_OUTPUT_LENGTH: usize = 200;
+
 /// テキストを指定された最大長（文字数）に切り詰める。
 /// サフィックスが収まる場合のみ省略メッセージ (`\n... (truncated)`) を末尾に付加する。
 /// `max_length` が 0 の場合は無制限（切り詰めなし）。
@@ -33,6 +37,83 @@ pub fn truncate_output(output: &str, max_length: usize) -> String {
     let truncated: String = output.chars().take(keep).collect();
 
     format!("{}{}", truncated, suffix)
+}
+
+/// 複数のツールの出力を正規化してつなぎ、`budget` 文字に収める（`None` は無制限）。
+///
+/// つないだ全体を先頭から切り詰めると、先に並んだツールの長い出力（formatter の差分、
+/// 解析結果の JSON 等）が上限を使い切り、後ろのツールの指摘が 1 文字も届かない。
+/// 収まらないときは出力ごとに切り詰める。短い出力はそのまま残し、残りを長い出力で等分する。
+///
+/// 出力が多く、等分すると 1 つあたりが短くなりすぎるときは、先頭から読める数だけを残し、
+/// 省いた数を末尾に書く。
+pub fn join_tool_outputs(outputs: &[String], separator: &str, budget: Option<usize>) -> String {
+    // 残りが無ければ、全文を連結・正規化する必要もない。
+    if budget == Some(0) {
+        return String::new();
+    }
+    let joined = normalize_lint_output(&outputs.join(separator));
+    let Some(budget) = budget else {
+        return joined;
+    };
+    if joined.chars().count() <= budget {
+        return joined;
+    }
+
+    let mut outputs: Vec<String> = outputs
+        .iter()
+        .map(|output| normalize_lint_output(output))
+        .collect();
+    let mut lengths: Vec<usize> = outputs.iter().map(|o| o.chars().count()).collect();
+    let separator_length = separator.chars().count();
+    let total = outputs.len();
+    // 末尾を 1 件外すたびに先頭から合計し直すと、ファイル数の二乗に比例する。
+    // 最低限の文字数から外した分だけを引き、省略件数の桁数も実際の表示に合わせる。
+    let mut minimum = lengths
+        .iter()
+        .map(|&n| n.min(MIN_SHARED_OUTPUT_LENGTH))
+        .sum::<usize>()
+        + separator_length * (total - 1);
+    let mut shown = total;
+    let mut note = None;
+    if minimum > budget {
+        loop {
+            shown -= 1;
+            if shown == 0 {
+                // 先頭 1 件と省略表示すら入らなければ、全体の先頭だけを残す。
+                return truncate_output(&joined, budget);
+            }
+            minimum -= lengths[shown].min(MIN_SHARED_OUTPUT_LENGTH) + separator_length;
+            if minimum <= budget {
+                let text = format!("... (and {} more outputs omitted)", total - shown);
+                if minimum + separator_length + text.chars().count() <= budget {
+                    note = Some(text);
+                    break;
+                }
+            }
+        }
+    }
+    outputs.truncate(shown);
+    lengths.truncate(shown);
+
+    let mut remaining = budget - separator_length * (shown - 1);
+    if let Some(text) = &note {
+        remaining -= separator_length + text.chars().count();
+    }
+    // 短い出力から順に割り当て、使い切らなかった分を後の（より長い）出力へ回す。
+    let mut order: Vec<usize> = (0..shown).collect();
+    order.sort_by_key(|&index| lengths[index]);
+    for (position, &index) in order.iter().enumerate() {
+        let share = lengths[index].min(remaining / (shown - position));
+        remaining -= share;
+        if share < lengths[index] {
+            outputs[index] = truncate_output(&outputs[index], share);
+        }
+    }
+    if let Some(text) = note {
+        outputs.push(text);
+    }
+    outputs.join(separator)
 }
 
 /// テキストからANSIエスケープコード（色、スタイル、カーソル制御、OSCハイパーリンク等）を除去する。
@@ -139,7 +220,7 @@ pub fn strip_ansi_codes(input: &str) -> String {
 ///   ツールが進捗バーを `\r` で繰り返し上書きするケースを集約）
 /// - 共通の絶対パスプレフィックスを除去（例: `/home/user/GitHub/project/`）
 /// - 通常の診断行は先頭・末尾の空白を除去し、連続する空白を1つに圧縮
-///   （行番号付きソース抜粋のコード本体と unified diff の全コード行は保持）
+///   （行番号付きのソース抜粋・差分行のコード本体と、unified diff の全コード行は保持）
 /// - biome の重複行番号 `X X │ text` (X 同一) を `X │ text` に圧縮
 ///   - unchanged context line では old/new が同一整数になるため redundant
 ///   - old != new のときは情報として保持する
@@ -744,18 +825,6 @@ fn leading_progress_prefix(line: &str) -> Option<&str> {
     }
 }
 
-/// 同一文字が連続する装飾文字をトークン効率のために圧縮する。
-/// 対象: `.`, `=`, `-`, `─`, `━`, `^`, `·`, `→`, `_`
-/// ルール:
-/// - `=`, `-`, `─`, `━`, `^`, `·`, `→`, `_` は4回以上の連続で1文字に圧縮
-/// - `.` は4回以上の連続、または行末の3連続以上で1文字に圧縮
-/// - `-` が2回以上連続して直後に `>` が続く場合は1文字に圧縮（`-->` → `->`、rustc の位置マーカー対策）
-/// - `_` は rustc/ruff/biome のマルチライン span 下線 `| |_____^` の範囲マーカー対策。
-///   snake_case 識別子の区切りは通常 1〜2 連続のため 4 連続以上の閾値では影響しない
-///
-/// 例: `====` → `=`, `...............` → `.`, `text...` → `text.`, `^^^^^^` → `^`,
-///     `············` → `·`, `→→→→` → `→`, `-->` → `->`, `---->` → `->`,
-///     `| |_______________^` → `| |_^`
 /// 行番号付きソース抜粋行（`3 │ code` / `182 | code` / `> 3 │ code` /
 /// biome の `129 129 │ code`）について、コード本体が始まるバイトオフセットを返す。
 /// 行番号と区切りを持たない行では `None`。
@@ -763,6 +832,11 @@ fn leading_progress_prefix(line: &str) -> Option<&str> {
 /// 区切りより前が「数字と半角スペースだけ」で、かつ数字を 1 つ以上含むことを要求する。
 /// rustc のマルチライン span 下線（`| |_______^`）は区切りの前が空なので `None` になり、
 /// 従来どおり圧縮対象に残る。
+///
+/// 修正案の差分行は、区切りの代わりに差分記号を行番号の後ろに置く。rustc / clippy の
+/// `11 -     for i in …` / `11 +     for x in …` / `4 ~         Some(v) => …` と、ruff の
+/// `3  +         x = (` がこれにあたる。エージェントが書き写す修正後のコードなので、
+/// 記号の後ろをコード本体として扱う。
 fn source_line_body_offset(line: &str) -> Option<usize> {
     // 拡張子フックの先頭行には `[tool] ` が付く。ラベルの分もオフセットに含める。
     let without_label = strip_tool_label_prefix(line);
@@ -773,15 +847,24 @@ fn source_line_body_offset(line: &str) -> Option<usize> {
             0
         };
     let head = &line[start..];
-    let (sep_at, sep) = head.char_indices().find(|(_, c)| *c == '|' || *c == '│')?;
-    let prefix = &head[..sep_at];
-    if !prefix.chars().any(|c| c.is_ascii_digit()) {
+    let (sep_at, sep) = head
+        .char_indices()
+        .find(|(_, c)| !c.is_ascii_digit() && *c != ' ')?;
+    let number = &head[..sep_at];
+    if !number.contains(|c: char| c.is_ascii_digit()) {
         return None;
     }
-    if !prefix.chars().all(|c| c.is_ascii_digit() || c == ' ') {
-        return None;
-    }
-    Some(start + sep_at + sep.len_utf8())
+    let body = &head[sep_at + sep.len_utf8()..];
+    let starts_body = match sep {
+        '|' | '│' => true,
+        // `12-34` や `3 -->` を差分行と取り違えないよう、記号の前後の空白まで確かめる。
+        // 空行の差分は記号で行が終わる（パス短縮の判定では改行が残っている）。
+        '+' | '-' | '~' => {
+            number.ends_with(' ') && body.chars().next().is_none_or(char::is_whitespace)
+        }
+        _ => false,
+    };
+    starts_body.then(|| line.len() - body.len())
 }
 
 /// 装飾文字の圧縮を、ソース抜粋行の**コード本体には適用せず**行番号側だけに掛ける。
@@ -806,6 +889,18 @@ fn collapse_repeated_chars_outside_source_body(line: &str) -> String {
     }
 }
 
+/// 同一文字が連続する装飾文字をトークン効率のために圧縮する。
+/// 対象: `.`, `=`, `-`, `─`, `━`, `^`, `·`, `→`, `_`
+/// ルール:
+/// - `=`, `-`, `─`, `━`, `^`, `·`, `→`, `_` は4回以上の連続で1文字に圧縮
+/// - `.` は4回以上の連続、または行末の3連続以上で1文字に圧縮
+/// - `-` が2回以上連続して直後に `>` が続く場合は1文字に圧縮（`-->` → `->`、rustc の位置マーカー対策）
+/// - `_` は rustc/ruff/biome のマルチライン span 下線 `| |_____^` の範囲マーカー対策。
+///   snake_case 識別子の区切りは通常 1〜2 連続のため 4 連続以上の閾値では影響しない
+///
+/// 例: `====` → `=`, `...............` → `.`, `text...` → `text.`, `^^^^^^` → `^`,
+///     `············` → `·`, `→→→→` → `→`, `-->` → `->`, `---->` → `->`,
+///     `| |_______________^` → `| |_^`
 fn collapse_repeated_chars(input: &str) -> String {
     let mut result = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
@@ -814,10 +909,7 @@ fn collapse_repeated_chars(input: &str) -> String {
     let mut leading_whitespace_only = true;
     while let Some(c) = chars.next() {
         let at_line_start = leading_whitespace_only;
-        let prev_is_alphanumeric = result
-            .chars()
-            .next_back()
-            .is_some_and(char::is_alphanumeric);
+        let prev = result.chars().next_back();
         result.push(c);
         if !c.is_whitespace() {
             leading_whitespace_only = false;
@@ -835,16 +927,21 @@ fn collapse_repeated_chars(input: &str) -> String {
             // `collapse_repeated_chars_outside_source_body` の保護対象外なので、
             // ここで判定しないとエージェントが存在しない識別子を前提に修正を書く。
             let underscore_in_identifier = c == '_'
-                && (prev_is_alphanumeric || chars.peek().is_some_and(|n| n.is_alphanumeric()));
+                && (prev.is_some_and(char::is_alphanumeric)
+                    || chars.peek().is_some_and(|n| n.is_alphanumeric()));
+            // Go の「./...」は再帰的なパッケージ指定。「./.」にすると対象が変わる。
+            let dots_in_path = c == '.'
+                && (matches!(prev, Some('/' | '\\')) || matches!(chars.peek(), Some('/' | '\\')));
             // `-->` → `->` は rustc/clippy の位置マーカー圧縮が目的で、これは
             // 行頭（インデントを除く）にしか現れない。位置を問わずに当てると、
             // diff 行に含まれるソースコードの `<!-- note -->` を `<!-- note ->` に
             // 壊す。4 連以上（`text ---->`）は下の一般ルールが引き続き圧縮する。
             let location_marker =
                 c == '-' && count >= 2 && at_line_start && chars.peek() == Some(&'>');
-            let should_collapse = (count >= 4 && !underscore_in_identifier)
-                || (c == '.' && count >= 3 && chars.peek().is_none())
-                || location_marker;
+            let should_collapse = !dots_in_path
+                && ((count >= 4 && !underscore_in_identifier)
+                    || (c == '.' && count >= 3 && chars.peek().is_none())
+                    || location_marker);
             if !should_collapse {
                 for _ in 1..count {
                     result.push(c);
@@ -1305,6 +1402,14 @@ mod tests {
         ] {
             assert_eq!(normalize_lint_output(input), input);
         }
+    }
+
+    #[test]
+    fn test_normalize_preserves_path_dots_alongside_progress() {
+        let input = "Building...\nhint: go test ./...\ncheck .\\...\nfile: src/..../lib.rs";
+        let expected = "Building.\nhint: go test ./...\ncheck .\\...\nfile: src/..../lib.rs";
+        assert_eq!(normalize_lint_output(input), expected);
+        assert_eq!(normalize_lint_output(expected), expected);
     }
 
     #[test]
@@ -1841,6 +1946,74 @@ mod tests {
     }
 
     #[test]
+    fn test_normalize_preserves_numbered_diff_lines_from_ruff() {
+        // ruff の差分は、追加行だけに行番号が付く。削除行・追加行・文脈行のどれも、
+        // 字下げと文字列内の空白を含めてコードをそのまま返す。
+        let input = "unformatted: File would be reformatted\n  --> demo.py:3:13\n   |\n2  |     try:\n   -         x = \"a    b\" if tag else \"____\"\n3  +         x = (\n4  +             \"a    b\"\n5  +\n6  +             if tag\n17 |     return x\n   |\n";
+        assert_eq!(
+            normalize_lint_output(input),
+            "unformatted: File would be reformatted\n-> demo.py:3:13\n2 |     try:\n-         x = \"a    b\" if tag else \"____\"\n3 +         x = (\n4 +             \"a    b\"\n5 +\n6 +             if tag\n17 |     return x"
+        );
+    }
+
+    #[test]
+    fn test_normalize_preserves_numbered_diff_lines_from_rustc() {
+        // rustc / clippy の修正案は、行番号の後ろに `-` / `+` / `~` を置く。
+        let input = "help: use the following instead\n   |\n11 -     for i in 0..v.len() { println!(\"{}    ____ {}\", i, v[i]) }\n11 +     for x in &v { println!(\"{}    ____ {}\", 0, x) }\n 4 ~         Some(v) => call(\"<!-- a -->\", \"→ → → →\"),\n   |\n";
+        assert_eq!(
+            normalize_lint_output(input),
+            "help: use the following instead\n11 -     for i in 0..v.len() { println!(\"{}    ____ {}\", i, v[i]) }\n11 +     for x in &v { println!(\"{}    ____ {}\", 0, x) }\n4 ~         Some(v) => call(\"<!-- a -->\", \"→ → → →\"),"
+        );
+        // 拡張子フックがツール名を付けた後にもう一度正規化しても、同じ結果になる。
+        let labeled = "[clippy] 4 ~         Some(v) => call(\"a  b\"),";
+        assert_eq!(normalize_lint_output(labeled), labeled);
+    }
+
+    #[test]
+    fn test_normalize_preserves_absolute_paths_in_numbered_diff() {
+        // 修正案のコードに含まれる絶対パスは引数の値なので、診断のパスと一緒に短縮しない。
+        let input = "error: invalid path\n --> /work/project/main.rs:2:1\n2 ~ copy(\"/work/project/input\", /work/project/output)\n3 +\n --> /work/project/other.rs:3:1\n";
+        assert_eq!(
+            normalize_lint_output(input),
+            "error: invalid path\n-> main.rs:2:1\n2 ~ copy(\"/work/project/input\", /work/project/output)\n3 +\n-> other.rs:3:1"
+        );
+    }
+
+    #[test]
+    fn test_source_line_body_offset_shapes() {
+        // (行, コード本体)。本体が None の行はソース行として扱わない。
+        for (line, body) in [
+            ("3 │ code", Some(" code")),
+            ("129 129 │ code", Some(" code")),
+            ("> 3 | a | b", Some(" a | b")),
+            ("6 | |     }", Some(" |     }")),
+            ("3 |", Some("")),
+            ("11 - old", Some(" old")),
+            ("3  + new", Some(" new")),
+            ("4 ~ new", Some(" new")),
+            ("5 +", Some("")),
+            ("5 +\r\n", Some("\r\n")),
+            ("[ruff] 3 + new", Some(" new")),
+            // 行番号が無い、記号の前後に空白が無い、数式・範囲・矢印は差分行ではない。
+            ("- old", None),
+            ("| |_____^", None),
+            ("12-34 lines", None),
+            ("3 -->", None),
+            ("1 +2", None),
+            ("3: 7 error", None),
+            ("63 / 212 ( 29%)", None),
+            ("", None),
+            ("42", None),
+        ] {
+            assert_eq!(
+                source_line_body_offset(line).map(|offset| &line[offset..]),
+                body,
+                "line: {line:?}"
+            );
+        }
+    }
+
+    #[test]
     fn test_normalize_compresses_indent_and_preserves_source_symbols() {
         // 可視化されたインデントを圧縮しても、後続の文字列リテラルはそのまま残す。
         let input = "[formatter] 3 │ - → → → → let text = \"a  b → → → → · · · ·\";  ";
@@ -2075,6 +2248,110 @@ mod tests {
         // 空文字列は空文字列を返す
         assert_eq!(truncate_output("", 10), "");
         assert_eq!(truncate_output("", 0), "");
+    }
+
+    // === join_tool_outputs テスト ===
+
+    fn outputs(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| item.to_string()).collect()
+    }
+
+    #[test]
+    fn test_join_tool_outputs_within_budget_matches_whole_normalization() {
+        // 収まるときは、つないだ全体を正規化した結果（ツールをまたぐ重複の除去を含む）を返す。
+        let items = outputs(&[
+            "[a] x.py:1:1  bad\nhelp: Remove it",
+            "[b] y.py:2:1  bad\nhelp: Remove it",
+        ]);
+        let expected = "[a] x.py:1:1 bad\nhelp: Remove it\n[b] y.py:2:1 bad";
+        for budget in [None, Some(1000), Some(expected.chars().count())] {
+            assert_eq!(join_tool_outputs(&items, "\n", budget), expected);
+        }
+        assert_eq!(join_tool_outputs(&[], "\n", Some(10)), "");
+    }
+
+    #[test]
+    fn test_join_tool_outputs_gives_unused_share_to_long_outputs() {
+        // 短い出力は全文を残し、余った分は長い出力で等分する。順番は変えない。
+        let long_a = format!("[a] {}", "あ".repeat(2000));
+        let long_c = format!("[c] {}", "い".repeat(3000));
+        let items = outputs(&[&long_a, "[b] short", &long_c]);
+        let result = join_tool_outputs(&items, "\n\n", Some(1000));
+
+        let sections: Vec<&str> = result.split("\n\n").collect();
+        assert_eq!(sections.len(), 3);
+        assert!(sections[0].starts_with("[a] あ") && sections[0].ends_with("\n... (truncated)"));
+        assert_eq!(sections[1], "[b] short");
+        assert!(sections[2].starts_with("[c] い") && sections[2].ends_with("\n... (truncated)"));
+        let lengths: Vec<usize> = sections.iter().map(|s| s.chars().count()).collect();
+        assert_eq!(result.chars().count(), 1000, "上限を使い切る: {lengths:?}");
+        assert!(lengths[0].abs_diff(lengths[2]) <= 1, "{lengths:?}");
+    }
+
+    #[test]
+    fn test_join_tool_outputs_omits_outputs_that_would_be_unreadable() {
+        // 10 個を等分すると 1 つ 100 文字に満たない。読める長さで並べ、残りは数だけを書く。
+        let items: Vec<String> = (1..=10)
+            .map(|i| format!("[tool{i}] {}", "x".repeat(500)))
+            .collect();
+        let result = join_tool_outputs(&items, "\n", Some(1000));
+
+        assert!(result.chars().count() <= 1000);
+        assert_eq!(result.matches("[tool").count(), 4, "{result}");
+        assert!(
+            result.ends_with("\n... (and 6 more outputs omitted)"),
+            "{result}"
+        );
+        for section in result.split("\n[tool").take(4) {
+            assert!(section.chars().count() >= MIN_SHARED_OUTPUT_LENGTH - "\n[tool".len());
+        }
+    }
+
+    #[test]
+    fn test_join_tool_outputs_reserves_only_the_displayed_omission_count() {
+        // 全 10 件でも、省略するのは 9 件。ちょうど入る省略表示を桁数の差で落とさない。
+        let items = vec!["語".repeat(500); 10];
+        let note = "\n... (and 9 more outputs omitted)";
+        let limit = MIN_SHARED_OUTPUT_LENGTH + note.chars().count();
+        let expected = truncate_output(&items[0], MIN_SHARED_OUTPUT_LENGTH) + note;
+        assert_eq!(join_tool_outputs(&items, "\n", Some(limit)), expected);
+        assert_eq!(
+            join_tool_outputs(&items, "\n", Some(limit - 1)),
+            truncate_output(&items[0], limit - 1)
+        );
+    }
+
+    #[test]
+    fn test_join_tool_outputs_with_tiny_budget_keeps_the_beginning() {
+        // 分けると何も読めない上限では、従来どおり全体の先頭だけを残す。
+        let items = outputs(&[&"a".repeat(300), &"b".repeat(300)]);
+        assert_eq!(join_tool_outputs(&items, "\n", Some(0)), "");
+        assert_eq!(join_tool_outputs(&items, "\n", Some(5)), "aaaaa");
+        assert_eq!(
+            join_tool_outputs(&items, "\n", Some(30)),
+            format!("{}\n... (truncated)", "a".repeat(14))
+        );
+    }
+
+    #[test]
+    fn test_join_tool_outputs_never_exceeds_budget() {
+        // 出力の数・長さ・上限の組み合わせを変えても、上限を超えず、2 回目の正規化でも変わらない。
+        for count in 1..=12usize {
+            for seed in 0..7usize {
+                let items: Vec<String> = (0..count)
+                    .map(|i| format!("[t{i}] {}", "語".repeat((i * 97 + seed * 131) % 700)))
+                    .collect();
+                for budget in [1, 16, 17, 40, 199, 200, 235, 401, 640, 1000, 5000] {
+                    let result = join_tool_outputs(&items, "\n", Some(budget));
+                    assert!(
+                        result.chars().count() <= budget,
+                        "count={count} seed={seed} budget={budget}: {}",
+                        result.chars().count()
+                    );
+                    assert_eq!(normalize_lint_output(&result), result);
+                }
+            }
+        }
     }
 
     // === strip_ansi_codes 追加テスト ===

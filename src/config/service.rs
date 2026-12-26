@@ -637,9 +637,9 @@ commands = ["echo project"]
 
         // 旧挙動では rm_block=false に上書きされ、stop_hooks も 2 件に増えていた。
         // プロジェクト設定は未信頼入力なので、防御の緩和もコマンド追加も通さない。
-        assert!(config.rm_block); // ignored: project configs cannot disable blocking
-        assert!(config.kill_block); // kept from global
-        assert_eq!(config.stop_hooks.len(), 1); // project stop_hooks are ignored
+        assert!(config.rm_block); // プロジェクト設定ではブロックを無効にできない
+        assert!(config.kill_block); // グローバル設定の値のまま
+        assert_eq!(config.stop_hooks.len(), 1); // プロジェクト設定の stop_hooks は無視する
         assert_eq!(config.stop_hooks[0].commands, vec!["echo global"]);
         assert_eq!(
             config.warnings.len(),

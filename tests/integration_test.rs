@@ -2325,12 +2325,15 @@ fn test_agy_format_block_rm_command() {
         "artifactDirectoryPath": "/tmp/artifacts",
         "modelName": "test-model"
     }"#;
-    let (stdout, _stderr, exit_code) = run_hook_with_format_and_event(input, "agy", "PreToolUse");
+    // `--event` の綴りが違っても、書き間違えていても、危険コマンドの検査は外れない
+    for event in ["PreToolUse", "preToolUse", "pre_tool_use", "PreTolUse"] {
+        let (stdout, _stderr, exit_code) = run_hook_with_format_and_event(input, "agy", event);
 
-    assert_eq!(exit_code, 0);
-    let parsed: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
-    assert_eq!(parsed["decision"], "deny");
-    assert!(!parsed["reason"].as_str().unwrap().trim().is_empty());
+        assert_eq!(exit_code, 0, "{event}");
+        let parsed: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+        assert_eq!(parsed["decision"], "deny", "{event}");
+        assert!(!parsed["reason"].as_str().unwrap().trim().is_empty());
+    }
 }
 
 #[test]
@@ -2381,13 +2384,47 @@ fn test_agy_malformed_stop_event_uses_required_decision() {
 
 // === Grok CLI フォーマット ===
 
+/// 公式仕様の形の Grok の入力を作る。
+///
+/// Grok は camelCase のキーに加えて Claude Code の snake_case の別名も送る。
+/// イベント名の値は、`hookEventName` が snake_case、`hook_event_name` が PascalCase。
+fn grok_payload(snake_event: &str, pascal_event: &str, extra: serde_json::Value) -> String {
+    let mut payload = serde_json::json!({
+        "hookEventName": snake_event,
+        "hook_event_name": pascal_event,
+        "sessionId": "grok-session",
+        "session_id": "grok-session",
+        "cwd": "/tmp",
+        "workspaceRoot": "/tmp",
+        "permissionMode": "default",
+        "permission_mode": "default",
+        "timestamp": "2026-04-14T12:00:00Z",
+    });
+    for (key, value) in extra.as_object().unwrap() {
+        payload[key] = value.clone();
+    }
+    payload.to_string()
+}
+
+fn grok_shell_payload(command: &str) -> String {
+    let input = serde_json::json!({"command": command});
+    grok_payload(
+        "pre_tool_use",
+        "PreToolUse",
+        serde_json::json!({
+            "toolName": "run_terminal_command", "tool_name": "run_terminal_command",
+            "toolInput": input, "tool_input": input,
+            "toolUseId": "call-1", "toolInputTruncated": false,
+        }),
+    )
+}
+
 #[test]
 fn test_grok_format_block_rm_command() {
-    let input = r#"{"hookEventName":"PreToolUse","sessionId":"s","cwd":"/tmp","workspaceRoot":"/tmp","toolName":"Bash","toolInput":{"command":"rm -rf /tmp/test"}}"#;
-    let (stdout, _stderr, exit_code) = run_hook_with_format(input, "grok");
+    let (stdout, _stderr, exit_code) =
+        run_hook_with_format(&grok_shell_payload("rm -rf /tmp/test"), "grok");
 
-    // Grok は「exit 0 = 許可、exit 2 = 拒否、それ以外はフェイルオープン」。
-    // deny JSON と exit 2 の両方で拒否を表明し、どちらの解釈でもブロックを成立させる。
+    // deny の JSON と exit 2 の両方で拒否を表明し、どちらの解釈でもブロックを成立させる。
     assert_eq!(exit_code, 2, "rm command should be denied: {}", stdout);
     let parsed: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
     assert_eq!(parsed["decision"], "deny");
@@ -2402,48 +2439,222 @@ fn test_grok_format_block_rm_command() {
 
 #[test]
 fn test_grok_format_allow_safe_command() {
-    let input = r#"{"hookEventName":"PreToolUse","sessionId":"s","toolName":"Bash","toolInput":{"command":"git status"}}"#;
-    let (stdout, _stderr, exit_code) = run_hook_with_format(input, "grok");
+    let (stdout, _stderr, exit_code) =
+        run_hook_with_format(&grok_shell_payload("git status"), "grok");
 
     assert_eq!(exit_code, 0, "safe command should be allowed");
     assert_eq!(stdout.trim(), "{}", "allow should be an empty object");
 }
 
+/// Grok は `~/.claude/settings.json` に登録したフックも既定で読み、`--format claude` の
+/// claw-hooks に Grok の形の入力を渡す。ここで素通りすると、Claude Code 用に入れた
+/// 危険コマンドのブロックが Grok では効かない。
+#[test]
+fn test_grok_payload_through_claude_format_is_blocked() {
+    let (stdout, _stderr, exit_code) =
+        run_hook_with_format(&grok_shell_payload("rm -rf /tmp/test"), "claude");
+    assert_eq!(exit_code, 0);
+    let parsed: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(parsed["hookSpecificOutput"]["permissionDecision"], "deny");
+
+    let (stdout, _stderr, exit_code) =
+        run_hook_with_format(&grok_shell_payload("git status"), "claude");
+    assert_eq!(exit_code, 0);
+    assert_eq!(stdout.trim(), "{}");
+}
+
 #[test]
 fn test_grok_format_unsupported_event_passthrough() {
-    let input = r#"{"hookEventName":"SessionStart","sessionId":"s"}"#;
-    let (stdout, _stderr, exit_code) = run_hook_with_format(input, "grok");
+    let input = grok_payload("session_start", "SessionStart", serde_json::json!({}));
+    let (stdout, _stderr, exit_code) = run_hook_with_format(&input, "grok");
 
     assert_eq!(exit_code, 0, "out-of-scope event should pass through");
     assert_eq!(stdout.trim(), "{}");
 }
 
 #[test]
-fn test_grok_empty_input_is_fail_closed() {
-    let (stdout, _stderr, exit_code) = run_hook_with_format("", "grok");
+fn test_grok_unreadable_input_is_fail_closed() {
+    for input in [
+        "",
+        "{not json",
+        r#"{"hookEventName":"pre_tool_use","toolInput":{"command":"rm"#,
+    ] {
+        let (stdout, _stderr, exit_code) = run_hook_with_format(input, "grok");
 
-    assert_eq!(exit_code, 2, "empty input should be denied");
-    let parsed: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
-    assert_eq!(parsed["decision"], "deny");
+        assert_eq!(exit_code, 2, "unreadable input should be denied: {input}");
+        let parsed: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+        assert_eq!(parsed["decision"], "deny");
+        assert!(parsed["reason"].as_str().unwrap().contains("fail-closed"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_grok_post_edit_returns_diagnostics_only_for_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.toml");
+    let file = dir.path().join("demo.txt");
+    std::fs::write(&file, "demo").unwrap();
+    std::fs::write(
+        &config,
+        "[extension_hooks]\n'.txt' = ['printf formatted {file}']\n",
+    )
+    .unwrap();
+    for format in ["grok", "claude"] {
+        for (tool, edited) in [("search_replace", true), ("lsp", false)] {
+            let input = grok_payload(
+                "post_tool_use",
+                "PostToolUse",
+                serde_json::json!({
+                    "toolName": tool, "tool_name": tool,
+                    "toolInput": {"file_path": file}, "tool_input": {"file_path": file},
+                }),
+            );
+            let (stdout, stderr, code) = run_hook_with_config_and_format(&input, format, &config);
+            assert_eq!(code, 0, "{format} {tool}: {stderr}");
+            let output: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+            let context = &output["hookSpecificOutput"]["additionalContext"];
+            if edited {
+                assert!(
+                    context.as_str().unwrap().contains("formatted"),
+                    "{format} {tool}: {stdout}"
+                );
+            } else {
+                assert_eq!(output, serde_json::json!({}), "{format} {tool}");
+            }
+        }
+    }
 }
 
 #[test]
-fn test_grok_invalid_json_is_fail_closed() {
-    let (stdout, _stderr, exit_code) = run_hook_with_format("{not json", "grok");
+fn test_grok_stop_blocks_once_and_ignores_session_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.toml");
+    // 起動失敗も報告対象にする。OS 固有のシェルや実行時間に依存しない。
+    std::fs::write(
+        &config,
+        "[[stop_hooks]]\ncommands = ['claw-hooks-test-missing-command']\nreport = true\n",
+    )
+    .unwrap();
+    let stop = |reason: &str, active: bool| {
+        grok_payload(
+            "stop",
+            "Stop",
+            serde_json::json!({
+                "reason": reason,
+                "stopHookActive": active, "stop_hook_active": active,
+                "lastAssistantMessage": "done", "last_assistant_message": "done",
+            }),
+        )
+    };
+    for format in ["grok", "claude"] {
+        let (stdout, stderr, code) =
+            run_hook_with_config_and_format(&stop("end_turn", false), format, &config);
+        assert_eq!(code, 0, "{format}: {stderr}");
+        let output: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(output["decision"], "block", "{format}: {stdout}");
+        assert!(!output["reason"].as_str().unwrap().is_empty());
 
-    assert_eq!(exit_code, 2, "malformed input should be denied");
-    let parsed: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
-    assert_eq!(parsed["decision"], "deny");
-    assert!(parsed["reason"].as_str().unwrap().contains("fail-closed"));
+        // セッション終了時の Stop は最大 1.5 秒で打ち切られ、判定も捨てられる
+        for reason in ["channel_closed", "shutdown"] {
+            let (stdout, stderr, code) =
+                run_hook_with_config_and_format(&stop(reason, false), format, &config);
+            assert_eq!(code, 0, "{format}: {stderr}");
+            assert_eq!(stdout.trim(), "{}", "{format} {reason}");
+        }
+
+        // 再試行の予定が無い継続中の停止では、フックを走らせずに停止を許す
+        let (stdout, stderr, code) =
+            run_hook_with_config_and_format(&stop("end_turn", true), format, &config);
+        assert_eq!(code, 0, "{format}: {stderr}");
+        assert_eq!(stdout.trim(), "{}", "{format}");
+    }
 }
 
-#[test]
-fn test_grok_stop_event_allows_stop() {
-    let input = r#"{"hookEventName":"Stop","sessionId":"s"}"#;
-    let (stdout, _stderr, exit_code) = run_hook_with_format(input, "grok");
+// === 出力の上限を複数のコマンドで分け合う ===
 
-    assert_eq!(exit_code, 0, "Stop is a post-hook and cannot be blocked");
-    assert_eq!(stdout.trim(), "{}");
+#[cfg(unix)]
+#[test]
+fn test_output_limit_is_shared_between_commands() {
+    // 先に並んだコマンドの長い出力が `output_max_length` を使い切って、後ろのコマンドの
+    // 指摘が届かない、ということが無いようにする。編集後のフックと Stop の両方で確かめる。
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.toml");
+    std::fs::write(
+        &config,
+        r#"output_max_length = 600
+
+[extension_hooks]
+".txt" = ["sh -c 'seq 1 900' {file}", "sh -c 'echo second finding' {file}"]
+
+[[stop_hooks]]
+commands = ["sh -c 'seq 1 900; exit 1'", "sh -c 'echo second finding; exit 1'"]
+report = true
+"#,
+    )
+    .unwrap();
+
+    let edit = serde_json::json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Write",
+        "tool_input": {"file_path": dir.path().join("a.txt"), "content": "x"},
+    });
+    let (stdout, stderr, code) =
+        run_hook_with_config_and_format(&edit.to_string(), "claude", &config);
+    assert_eq!(code, 0, "{stderr}");
+    let output: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let context = output["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(context.chars().count() <= 600, "{context}");
+    assert!(context.starts_with("[sh] 1\n2\n"), "{context}");
+    assert!(
+        context.ends_with("\n... (truncated)\n[sh] second finding"),
+        "{context}"
+    );
+
+    let stop = serde_json::json!({"hook_event_name": "Stop", "stop_hook_active": false});
+    let (stdout, stderr, code) =
+        run_hook_with_config_and_format(&stop.to_string(), "claude", &config);
+    assert_eq!(code, 0, "{stderr}");
+    let output: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(output["decision"], "block", "{stdout}");
+    let reason = output["reason"].as_str().unwrap();
+    assert!(reason.chars().count() <= 600, "{reason}");
+    assert!(reason.contains("Stop hook failed: sh\n1\n2\n"), "{reason}");
+    assert!(
+        reason.ends_with("\n... (truncated)\n\nStop hook failed: sh\nsecond finding"),
+        "{reason}"
+    );
+}
+
+// === Claude Code: スキルの差し込みコマンド ===
+
+/// スキルの読み込み中に走る差し込みコマンドには `PreToolUse` が発火しない。
+#[test]
+fn test_claude_pre_skill_shell_command_blocks_dangerous_commands() {
+    for (command, blocked) in [("rm -rf /tmp/demo", true), ("git log --oneline", false)] {
+        let input = serde_json::json!({
+            "hook_event_name": "PreSkillShellCommand",
+            "session_id": "s",
+            "tool_name": "Bash",
+            "tool_input": {"command": command},
+            "command_name": "pr-summary",
+            "command_source": "projectSettings",
+            "invoked_by": "claude",
+        });
+        let (stdout, stderr, code) = run_hook(&input.to_string());
+        assert_eq!(code, 0, "{stderr}");
+        let output: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+        if blocked {
+            assert_eq!(
+                output["hookSpecificOutput"]["permissionDecision"], "deny",
+                "{stdout}"
+            );
+        } else {
+            assert_eq!(output, serde_json::json!({}));
+        }
+    }
 }
 
 // === 設定エラー時のフェイルクローズ ===
@@ -2698,6 +2909,50 @@ fn test_windsurf_post_write_code_stays_silent_without_findings() {
 
     assert_eq!(exit_code, 0, "診断が無ければ通常終了 (stderr={stderr})");
     assert_eq!(stdout.trim(), "{}");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_post_edit_runs_only_for_successful_writes() {
+    // 失敗時も対象パスは届く。stdout が常に空オブジェクトの形式でも副作用を確かめる。
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_temp_config(
+        &dir,
+        "[extension_hooks]\n\".rs\" = [\"touch {file}.checked\"]\n",
+    );
+    for format in ["claude", "agy"] {
+        let target = dir.path().join(format!("{format}.rs"));
+        std::fs::write(&target, "fn main() {}").unwrap();
+        let marker = target.with_extension("rs.checked");
+        for success in [false, true] {
+            let input = if format == "claude" {
+                serde_json::json!({
+                    "hook_event_name": "PostToolUse",
+                    "tool_name": "Edit",
+                    "tool_input": {"file_path": target},
+                    "tool_response": if success {
+                        serde_json::json!({"filePath": target})
+                    } else {
+                        serde_json::json!("Edit failed")
+                    }
+                })
+            } else {
+                serde_json::json!({
+                    "toolCall": {"name": "replace_file_content", "args": {"TargetFile": target}},
+                    "error": if success { "" } else { "No match" }
+                })
+            };
+            let (stdout, stderr, code) = run_hook_with_config_format_and_event(
+                &input.to_string(),
+                format,
+                &config,
+                (format == "agy").then_some("PostToolUse"),
+            );
+            assert_eq!(code, 0, "{format}: {stderr}");
+            assert_eq!(stdout.trim(), "{}", "{format}: {stderr}");
+            assert_eq!(marker.exists(), success, "{format}: {input}");
+        }
+    }
 }
 
 #[test]
@@ -3273,18 +3528,44 @@ fn test_command_hook_cursor_drops_context_but_blocks() {
 #[test]
 fn test_command_hook_grok_deny_uses_exit_code_two() {
     let fixture = CommandHookFixture::new("cat > /dev/null\necho 'no' >&2\nexit 2", "");
-    let payload = serde_json::json!({
-        "hookEventName": "PreToolUse",
-        "sessionId": "grok-session",
-        "cwd": fixture.dir.path(),
-        "toolName": "run_terminal_cmd",
-        "toolInput": {"command": "gws docs x"}
-    });
+    let payload = grok_command_hook_payload(fixture.dir.path());
     let (stdout, _, code) = fixture.run(&payload, "grok");
     assert_eq!(code, 2);
     let output: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
     assert_eq!(output["decision"], "deny");
     assert_eq!(output["reason"], "[sh] no");
+}
+
+/// Grok の `PreToolUse` は、判定なしの補足（`additionalContext`）をモデルに届ける。
+#[cfg(unix)]
+#[test]
+fn test_command_hook_grok_delivers_context() {
+    let fixture = CommandHookFixture::new(&recording_judge("echo 'grok hint'"), "");
+    let payload = grok_command_hook_payload(fixture.dir.path());
+    let (stdout, _, code) = fixture.run(&payload, "grok");
+    assert_eq!(code, 0);
+    let output: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(
+        output,
+        serde_json::json!({"hookSpecificOutput": {
+            "hookEventName": "PreToolUse", "additionalContext": "[sh] grok hint"
+        }})
+    );
+    let input = fixture.received().unwrap();
+    assert_eq!(input["agent"], "grok");
+    assert_eq!(input["context_delivery"], true);
+}
+
+#[cfg(unix)]
+fn grok_command_hook_payload(cwd: &std::path::Path) -> serde_json::Value {
+    serde_json::json!({
+        "hookEventName": "pre_tool_use",
+        "hook_event_name": "PreToolUse",
+        "sessionId": "grok-session",
+        "cwd": cwd,
+        "toolName": "run_terminal_command",
+        "toolInput": {"command": "gws docs x"}
+    })
 }
 
 /// プロジェクト設定の `command_hooks` は適用しない（任意コマンドの実行を生むため）。

@@ -20,7 +20,7 @@ use crate::config::{CommandHook, CommandHookErrorPolicy};
 use crate::domain::command::{program_label, run_with_timeout_tracked, spawn_piped_with_input};
 use crate::domain::invocation::{Analysis, CommandLineAnalysis, Invocation, StdinSource};
 use crate::domain::normalize::strip_ansi_codes;
-use crate::domain::parser::ShellParser;
+use crate::domain::parser::analyze_command;
 use crate::domain::{AgentProfile, Decision, HookEvent, HookInput, ToolInput};
 
 /// 判定器の環境に追加し、claw-hooks 自身の環境にあれば command hooks を丸ごと飛ばす環境変数。
@@ -371,7 +371,9 @@ impl<'a> EventContext<'a> {
 fn event_name(event: HookEvent) -> &'static str {
     match event {
         HookEvent::PermissionRequest => "PermissionRequest",
-        // applies_to を通るのは BeforeCommand と PermissionRequest だけ
+        // applies_to を通るのは実行前ゲート（`HookEvent::gates_command`）だけ。
+        // スキルの差し込みコマンド（BeforeSkillCommand）も「これから実行するコマンド」の
+        // 判定なので、判定器には PreToolUse として渡す。違いは context_delivery で伝わる。
         _ => "PreToolUse",
     }
 }
@@ -588,10 +590,8 @@ impl CommandHookFilter {
 impl Filter for CommandHookFilter {
     fn applies_to(&self, input: &HookInput) -> bool {
         // コマンド実行前/承認前イベントのシェルツール（Bash / PowerShell）にのみ適用
-        if !matches!(
-            input.event,
-            HookEvent::BeforeCommand | HookEvent::PermissionRequest
-        ) || !input.is_shell_tool()
+        if !input.event.gates_command()
+            || !input.is_shell_tool()
             || input.bash_command().is_none()
             || self.hooks.is_empty()
         {
@@ -611,8 +611,7 @@ impl Filter for CommandHookFilter {
         let Some(command) = input.bash_command() else {
             return Decision::allow();
         };
-        let analysis = ShellParser::new().extract_invocations(command);
-        self.judge(input, &analysis)
+        self.judge(input, &analyze_command(command))
     }
 
     fn priority(&self) -> u32 {
@@ -784,6 +783,7 @@ mod tests {
         assert!(filter.applies_to(&shell_input(HookEvent::BeforeCommand, "Bash", None)));
         assert!(filter.applies_to(&shell_input(HookEvent::BeforeCommand, "PowerShell", None)));
         assert!(filter.applies_to(&shell_input(HookEvent::PermissionRequest, "Bash", None)));
+        assert!(filter.applies_to(&shell_input(HookEvent::BeforeSkillCommand, "Bash", None)));
         assert!(!filter.applies_to(&shell_input(HookEvent::AfterFileEdit, "Bash", None)));
         assert!(!filter.applies_to(&shell_input(HookEvent::Stop, "Bash", None)));
         assert!(!filter.applies_to(&shell_input(HookEvent::BeforeCommand, "Write", None)));
@@ -860,7 +860,7 @@ mod tests {
         assert_eq!(stdin_of(StdinSource::Inherited), serde_json::Value::Null);
         assert_eq!(
             stdin_of(StdinSource::Literal {
-                value: Some("body\n".to_string())
+                value: Some("body\n".into())
             }),
             serde_json::json!({"value": "body\n", "static": true})
         );
@@ -896,6 +896,16 @@ mod tests {
             json["context_delivery"], false,
             "PermissionRequest の Allow に付けた補足はエージェントへ届かない"
         );
+    }
+
+    #[test]
+    fn test_request_json_skill_command_is_a_pre_tool_use_without_context() {
+        // スキルの差し込みコマンドも「これから実行するコマンド」なので、判定器からは
+        // PreToolUse に見える。補足は届かないため、それだけを context_delivery で伝える
+        let input = shell_input(HookEvent::BeforeSkillCommand, "Bash", None);
+        let json = request_value(&input, CLAUDE, Analysis::Complete);
+        assert_eq!(json["event"], "PreToolUse");
+        assert_eq!(json["context_delivery"], false);
     }
 
     #[test]

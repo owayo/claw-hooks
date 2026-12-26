@@ -1,7 +1,7 @@
 //! ローカルタイムゾーンを使用した日次ローテーション付きログシステム。
 
 use anyhow::Result;
-use chrono::Local;
+use chrono::{Local, NaiveDate};
 use logroller::{LogRoller, LogRollerBuilder, Rotation, RotationAge, TimeZone};
 use std::fs;
 use std::io::{self, Write as IoWrite};
@@ -118,7 +118,7 @@ pub fn init(config: &Config) -> Result<LoggingGuard> {
     Ok(guard)
 }
 
-/// 2日以上経過したログファイルを削除する。
+/// 最終更新から 48 時間を過ぎた日次ログだけを削除する。
 pub fn cleanup_old_logs(log_path: &Path) -> Result<()> {
     use std::time::{Duration, SystemTime};
 
@@ -131,29 +131,25 @@ pub fn cleanup_old_logs(log_path: &Path) -> Result<()> {
 
     for entry in fs::read_dir(log_path)? {
         let entry = entry?;
-        let path = entry.path();
-
-        // ログファイルのみ処理
-        if !path.is_file() {
+        // 保存先は他の用途と共有できる。接頭辞だけで判定すると設定やバックアップまで消す。
+        let name = entry.file_name();
+        let Some(date) = name.to_str().and_then(|s| s.strip_prefix("claw-hooks.")) else {
             continue;
-        }
-
-        let filename = match path.file_name().and_then(|n| n.to_str()) {
-            Some(n) => n,
-            None => continue,
         };
-
-        // claw-hooks のログファイルか確認
-        if !filename.starts_with("claw-hooks") {
+        // 日付として正しく、ゼロ埋めを含めて出力時と同じ表記のものに限る。
+        if date.len() != 10
+            || !NaiveDate::parse_from_str(date, "%Y-%m-%d").is_ok_and(|day| day.to_string() == date)
+        {
             continue;
         }
 
-        // 更新日時を確認
+        // DirEntry のメタデータはシンボリックリンクをたどらない。
         if let Ok(metadata) = entry.metadata()
+            && metadata.is_file()
             && let Ok(modified) = metadata.modified()
             && modified < cutoff
         {
-            let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(entry.path());
         }
     }
 
@@ -208,6 +204,33 @@ mod tests {
         cleanup_old_logs(log_path).unwrap();
 
         assert!(other_file.exists(), "Non-claw-hooks file should be kept");
+    }
+
+    #[test]
+    fn test_cleanup_old_logs_removes_only_exact_daily_log_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = SystemTime::now() - Duration::from_secs(3 * 24 * 60 * 60);
+        let keep = [
+            "claw-hooks",
+            "claw-hooks.toml",
+            "claw-hooks-note.md",
+            "claw-hooks.2024-02-29.bak",
+            "claw-hooks.2024-2-9",
+            "claw-hooks.2025-02-29",
+        ];
+        let daily = "claw-hooks.2024-02-29";
+        for name in keep.into_iter().chain([daily]) {
+            let path = dir.path().join(name);
+            fs::write(&path, "data").unwrap();
+            set_file_modified_time(&path, old).unwrap();
+        }
+
+        cleanup_old_logs(dir.path()).unwrap();
+
+        assert!(!dir.path().join(daily).exists());
+        for name in keep {
+            assert_eq!(fs::read(dir.path().join(name)).unwrap(), b"data", "{name}");
+        }
     }
 
     #[test]

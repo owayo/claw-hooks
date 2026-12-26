@@ -2,7 +2,7 @@
 
 Register `claw-hooks hook` in each agent's hooks file. This page lists, per agent, where the file lives, which events to register, and what the agent can and cannot receive back. How claw-hooks reads each agent's payload and what it answers is in the [CLI reference](cli-reference.md).
 
-Command hooks (`[[command_hooks]]`) need no entry of their own: their checkers run inside the command-blocking entry shown for each agent below. A checker can block a command on every agent, but its context reaches the agent only on Claude Code and Codex CLI (`PreToolUse`). See [Command Hook Protocol](cli-reference.md#command-hook-protocol).
+Command hooks (`[[command_hooks]]`) need no entry of their own: their checkers run inside the command-blocking entry shown for each agent below. A checker can block a command on every agent, but its context reaches the agent only on Claude Code, Codex CLI, and Grok CLI (`PreToolUse`). See [Command Hook Protocol](cli-reference.md#command-hook-protocol).
 
 ## Claude Code
 
@@ -14,7 +14,13 @@ Add to `~/.claude/settings.json` (user) or `.claude/settings.json` (project):
     "PreToolUse": [
       {
         "matcher": "Bash|PowerShell",
-        "hooks": [{ "type": "command", "command": "claw-hooks hook" }]
+        "hooks": [{ "type": "command", "command": "claw-hooks hook", "onFailure": "block" }]
+      }
+    ],
+    "PreSkillShellCommand": [
+      {
+        "matcher": "Bash|PowerShell",
+        "hooks": [{ "type": "command", "command": "claw-hooks hook", "onFailure": "block" }]
       }
     ],
     "PostToolUse": [
@@ -33,9 +39,15 @@ Add to `~/.claude/settings.json` (user) or `.claude/settings.json` (project):
 }
 ```
 
+`PreSkillShellCommand` checks the shell commands that a skill or slash command injects while it loads (`` !`command` ``). `PreToolUse` does not fire for those commands, so without this entry they run unchecked. It needs Claude Code v2.1.332 or later. Earlier versions ignore the entry and open each interactive session with the warning `Unknown hook event "PreSkillShellCommand" was ignored`, so update first or leave the entry out.
+
+`onFailure: "block"` (v2.1.295 or later) stops the command when claw-hooks itself cannot start, crashes, or times out. Without it, Claude Code lets the command through in those cases. Set it only on the two command-blocking entries: it has no effect on `Stop`, and a formatter failure after an edit has nothing left to block.
+
 Use `PostToolUse` for post-edit formatters. Claude Code also offers the filesystem-watcher event `FileChanged`, which claw-hooks passes through: a formatter rewrite can trigger that event again, and a generic formatter need not be idempotent. Do not register extension hooks under `FileChanged`.
 
 The `Bash|PowerShell` matcher also covers Monitor shell commands on Claude Code v2.1.314+. With a broad matcher such as `.*` or one naming `Monitor`, claw-hooks reads Monitor’s `command` through the same filters; WebSocket-only `ws` watches pass through. See [Monitor matching](https://code.claude.com/docs/en/hooks#match-monitor-commands).
+
+Grok CLI and Devin read these settings files too. If you use either of them, see [Grok CLI](#grok-cli) and [Devin CLI / Devin Local](#devin-cli--devin-local) before you register claw-hooks a second time.
 
 ## Cursor
 
@@ -72,6 +84,8 @@ Add to `<project>/.cursor/hooks.json` (project) or `~/.cursor/hooks.json` (user)
 > **Prefer project hooks when you use stop-time lint.** Cursor runs project hooks (`<project>/.cursor/hooks.json`) from the project root, but user hooks (`~/.cursor/hooks.json`) from `~/.cursor/`. claw-hooks resolves `condition = { file_exists = "Cargo.toml" }`, the `.claw-hooks.toml` lookup, and each hook's own working directory from that directory, so a user-level registration makes every project-type condition fail silently — and a hook without a condition (a `git-sc` auto-commit, say) runs in your Cursor config directory instead of the repository.
 
 > **Post-edit diagnostics can't be returned to Cursor.** `afterFileEdit` has no documented output schema, so formatters still rewrite files but linter text has nowhere to go. Run project-wide lint as a `stop` hook when you need the diagnostics — those come back through `followup_message`.
+
+Cursor's official hooks page now redirects to [Agents Window hooks](https://docs.grok.com/build/agents-window/hooks) in the Grok Build documentation. The Agents Window reads the same `.cursor/hooks.json` with the same camelCase event names, so use this section for it. For Grok's terminal UI, see [Grok CLI](#grok-cli).
 
 ## Windsurf (Cascade)
 
@@ -123,7 +137,7 @@ Add to `~/.gemini/config/hooks.json` (user) or `<project>/.agents/hooks.json` (p
 
 Notes:
 - **The matcher covers `manage_task` as well as `run_command`.** With `Action: "send_input"`, `manage_task` writes its `Input` to a running process's stdin. Start a persistent shell with `run_command` + `RunPersistent: true` and every later command arrives through `send_input` without ever passing `CommandLine`, so leaving `manage_task` unmatched lets the rm/kill/dd filters be bypassed entirely. The other actions (`list` / `status` / `kill`) manage the agent's own background tasks — unrelated to the shell `kill` command — and pass through.
-- **Pass `--event` for Antigravity.** Antigravity payloads carry no event-name field, and `PreToolUse` and `PostToolUse` are indistinguishable by shape — both send `toolCall` plus `stepIdx`, differing only in an optional `error`. Since `hooks.json` registers each event separately, `--event` tells claw-hooks which one it is. Without it, claw-hooks infers the event and resolves the ambiguous case to `PreToolUse`, which keeps command blocking intact but leaves post-edit hooks inactive.
+- **Pass `--event` for Antigravity.** Antigravity payloads carry no event-name field, and `PreToolUse` and `PostToolUse` are indistinguishable by shape — both send `toolCall` plus `stepIdx`, differing only in an optional `error`. Since `hooks.json` registers each event separately, `--event` tells claw-hooks which one it is. Without it, claw-hooks infers the event and resolves the ambiguous case to `PreToolUse`, which keeps command blocking intact but leaves post-edit hooks inactive. The name can also be written as `preToolUse` or `pre_tool_use`; a name claw-hooks does not know has the same effect as leaving the option out.
 - Extension hooks work on Antigravity when `--event PostToolUse` is set: the edited path is read from `toolCall.args.TargetFile`. The official `PostToolUse` output is fixed at `{}`, so formatters and linters **run** but their diagnostics cannot be returned to the agent. To surface diagnostics, run project-wide lint/typecheck as Stop hooks — those failures are injected back via `{"decision":"continue","reason":"..."}`.
 - Antigravity has no `stop_hook_active` / `loop_count` equivalent (`executionNum` is just an attempt counter and is `1` on a normal first stop), so claw-hooks cannot break a loop caused by a stop hook that fails forever. Give reported stop hooks a self-limiting exit condition.
 - `PreInvocation` / `PostInvocation` are out of claw-hooks' scope and pass through automatically; no hook entry is needed for those events.
@@ -187,7 +201,7 @@ Codex hooks are enabled by default. If you explicitly configure feature flags, u
 
 ## Devin CLI / Devin Local
 
-Use `--format devin`, separate from legacy Windsurf Cascade. Put this object in `.devin/hooks.v1.json`; in `~/.config/devin/config.json`, nest it under `"hooks"`:
+Use `--format devin`, separate from legacy Windsurf Cascade. Put this object in `.devin/hooks.v1.json`; in `~/.config/devin/config.json` (`%APPDATA%\devin\config.json` on Windows), nest it under `"hooks"`:
 
 ```json
 {
@@ -199,30 +213,36 @@ Use `--format devin`, separate from legacy Windsurf Cascade. Put this object in 
 
 `PermissionRequest` can also use the `^exec$` entry. Non-blocking calls return `{}`; rejected calls and failed reported Stop hooks return `decision: "block"` with `reason`. Post-edit output uses `hookSpecificOutput.additionalContext`. Continuing stops (`stop_hook_active: true`) skip hooks, with no automatic retry.
 
+**A Claude Code registration does not protect Devin.** By default Devin also loads the hooks in `.claude/settings.json` and `~/.claude/settings.json`, but it matches them against its own tool names. `Bash|PowerShell` does not match `exec`, so commands stay unchecked, while the `Stop` entry has no tool name to match and does run. Register the hooks above as well. Stop hooks then run twice, once from each file; to prevent that, turn off the import from Claude Code in `~/.config/devin/config.json`. This also stops Devin from reading Claude Code's rules, skills, and MCP servers:
+
+```json
+{ "read_config_from": { "claude": false } }
+```
+
 File edits accept `file_path`, `path`, or `notebook_path`; patches accept `patch` or `command`. The official reference names the tools without a complete argument schema: these shapes have automated coverage, but live CLI/Local integration is unverified. `write_to_process` input forwarding is outside this adapter's coverage; interactive shell sessions are not a complete enforcement boundary.
 
-Sources: [Hooks](https://docs.devin.ai/cli/extensibility/hooks/overview), [Lifecycle Hooks](https://docs.devin.ai/cli/extensibility/hooks/lifecycle-hooks).
+Sources: [Hooks](https://docs.devin.ai/cli/extensibility/hooks/overview), [Lifecycle Hooks](https://docs.devin.ai/cli/extensibility/hooks/lifecycle-hooks), [Configuration Import](https://docs.devin.ai/cli/reference/configuration/read-config-from).
 
 ## Grok CLI
 
-Add a JSON file under `~/.grok/hooks/` (personal) or `<project>/.grok/hooks/` (project):
+If claw-hooks is already registered for Claude Code, Grok uses that registration as well: it reads `~/.claude/settings.json` and `.claude/settings.json` by default, and claw-hooks recognizes Grok's payload there. To register claw-hooks for Grok itself, add a JSON file under `~/.grok/hooks/` (personal) or `<project>/.grok/hooks/` (project):
 
 ```json
 {
   "hooks": {
     "PreToolUse": [
       {
-        "hooks": [{ "type": "command", "command": "claw-hooks hook --format grok", "timeout": 10 }]
+        "hooks": [{ "type": "command", "command": "claw-hooks hook --format grok", "failClosed": true }]
       }
     ],
     "PostToolUse": [
       {
-        "hooks": [{ "type": "command", "command": "claw-hooks hook --format grok", "timeout": 10 }]
+        "hooks": [{ "type": "command", "command": "claw-hooks hook --format grok" }]
       }
     ],
     "Stop": [
       {
-        "hooks": [{ "type": "command", "command": "claw-hooks hook --format grok", "timeout": 10 }]
+        "hooks": [{ "type": "command", "command": "claw-hooks hook --format grok" }]
       }
     ]
   }
@@ -230,10 +250,23 @@ Add a JSON file under `~/.grok/hooks/` (personal) or `<project>/.grok/hooks/` (p
 ```
 
 Notes:
-- `matcher` is a regular expression tested against the tool name; omit it to match every tool. Grok maps Claude-style names such as `Bash` and `Edit` onto its own tool names, but the mapped names are not published, so omitting `matcher` is the safer choice — claw-hooks decides what to do from the payload itself and passes everything irrelevant through (see [Format Detection Logic](cli-reference.md#format-detection-logic)).
-- `timeout` is in **seconds** and defaults to `5`, which is short for formatters and project-wide lint. Raise it as shown above.
-- Project hooks only run after the repository is trusted: run `/hooks-trust` once, or start Grok with `--trust`.
-- Grok also loads Claude Code (`.claude/settings.json`) and Cursor (`.cursor/hooks.json`) hook files. If claw-hooks is already registered in one of those, keep a single registration so it does not run twice per event.
-- claw-hooks dispatches on the shape of `toolInput`, never on `toolName`: a `command` field means a shell command, a `file_path` / `filePath` / `notebook_path` / `notebookPath` field means a file edit, and anything else passes through. `toolName` and `toolInput` are both optional for the same reason — they are not what the decision is made from, and requiring them would deny unrelated tool calls (tools without arguments omit `toolInput` entirely).
-- `PreToolUse` is Grok's only blocking event. Every other event is a post-hook whose stdout is ignored, so extension hooks still reformat files and Stop hooks still run lint, but their output cannot be reported back to the agent — the same limitation as Windsurf's `post_cascade_response`.
-- Grok is fail-open for anything that is not an explicit deny: a timeout, a crash, or malformed output is recorded as a hook failure and the tool call proceeds. claw-hooks therefore emits the deny JSON **and** exit code `2` when it blocks, and uses exit `2` (never `1`) on its fail-closed paths, so the block holds under either reading of the contract.
+- **Register claw-hooks in one place.** Grok merges the hooks from `~/.grok/hooks/`, Claude Code's settings, and Cursor's `hooks.json`. It runs the same command only once, but `claw-hooks hook` and `claw-hooks hook --format grok` are different commands, so both run and every stop hook runs twice. If you use the file above, turn off the other sources in `~/.grok/config.toml`. Any other hooks in those files then stop running in Grok too:
+
+  ```toml
+  [compat.claude]
+  hooks = false
+
+  [compat.cursor]
+  hooks = false
+  ```
+
+- **Trust the folder first.** In an interactive session Grok runs no hooks, not even your personal ones, until the folder is trusted, so commands are not checked either. Grok asks when you open the folder; `/hooks-trust` and `--trust` do the same. `grok -p` runs your personal hooks without that step, but not the project's.
+- **`failClosed: true` on `PreToolUse` is recommended.** Without it, Grok lets the command through when claw-hooks cannot start, crashes, or times out. In Claude Code's settings file, `onFailure: "block"` does the same.
+- **Leave `matcher` out on `PreToolUse`.** `run_terminal_command` is not the only Grok tool that runs shell commands: `monitor` does too, and the documented aliases of `Bash` do not include it. claw-hooks checks every tool whose input has a `command` and passes the rest through. On `PostToolUse`, you can set `"matcher": "Edit|Write|NotebookEdit"` to avoid starting claw-hooks after every read or search; Grok maps those names onto its own editing tools.
+- `timeout` is in seconds. It defaults to `5` on `PreToolUse` and `600` on `PostToolUse` and `Stop`. Raise the `PreToolUse` value if a command hook's checker needs longer.
+- Lint output from `PostToolUse` reaches the agent as `additionalContext`, and a failed reported stop hook keeps the agent working, as on Claude Code. Grok ends the turn after 8 continuations, whatever the hooks return.
+- Stop hooks run only when a turn completes (`reason: "end_turn"`). Grok also fires `Stop` when the session ends, but cancels those hooks after 1.5 seconds and ignores the result, so claw-hooks runs nothing there.
+
+The payloads and responses follow the hook guide that ships with Grok CLI (`~/.grok/docs/user-guide/10-hooks.md`) and have automated coverage. They have not been tried against a live Grok session.
+
+Source: [Terminal UI hooks](https://docs.grok.com/build/features/hooks).

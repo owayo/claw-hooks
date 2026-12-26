@@ -1,13 +1,14 @@
 //! 設定バリデーション。
 
 use anyhow::{Result, bail};
-use regex::Regex;
 use std::collections::BTreeMap;
 
 use super::types::ProjectConfig;
 use super::{CommandHook, Config, CustomFilter, ExtensionHookCommand, HookCondition, StopHook};
 use crate::domain::command::display_label;
-use crate::domain::filters::ExtensionHookFilter;
+use crate::domain::filters::{CustomCommandFilter, ExtensionHookFilter};
+use crate::domain::parser::ShellParser;
+use crate::domain::shell_lexer::split_words;
 
 /// フックコマンドの最大タイムアウト秒数。
 /// フックは短時間で終わる前提のため、1日を超える値は設定ミスとして扱う。
@@ -100,8 +101,8 @@ pub fn validate_custom_filters(filters: &[CustomFilter]) -> Result<()> {
             bail!("custom_filters[{}]: command cannot be empty", i);
         }
 
-        // 正規表現パターンの検証
-        if let Err(e) = Regex::new(&filter.command) {
+        // 実行時と同じ組み立て方で、規則を作れることを確かめる
+        if let Err(e) = CustomCommandFilter::from_config(filter) {
             bail!(
                 "custom_filters[{}]: invalid regex pattern '{}': {}",
                 i,
@@ -327,17 +328,14 @@ fn missing_program(command: &str, condition: Option<&HookCondition>) -> Option<S
         return None;
     }
     // quote removal 後では `'NAME=value'` というプログラム名まで代入と誤認する。
-    if crate::domain::parser::split_shell_words_raw(command)
-        .first()
-        .is_some_and(|word| {
-            let Some((name, _)) = word.split_once('=') else {
-                return false;
-            };
-            // Bash/Zsh の追記代入も案内する。env/sudo の引数判定には広げない。
-            let name = name.strip_suffix('+').unwrap_or(name);
-            crate::domain::parser::ShellParser::is_env_assignment_token(&format!("{name}="))
-        })
-    {
+    if split_words(command).first().is_some_and(|word| {
+        let Some((name, _)) = word.split_once('=') else {
+            return false;
+        };
+        // Bash/Zsh の追記代入も案内する。env/sudo の引数判定には広げない。
+        let name = name.strip_suffix('+').unwrap_or(name);
+        ShellParser::is_env_assignment_token(&format!("{name}="))
+    }) {
         return Some(INLINE_ASSIGNMENT_WARNING.to_string());
     }
     // 明示的なパスは PATH を検索しないので、「PATH に無い」と書くと探す場所を誤らせる

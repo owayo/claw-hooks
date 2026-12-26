@@ -31,4 +31,6 @@ make ci      # Run the same checks as CI (no changes)
 Run `make` to list every target. Releases are published from GitHub Actions (**Actions → Release → Run workflow**).
 <!-- standard:dev:end -->
 
-`make test` and `make lint` run in two configurations, with all features (the tree-sitter AST parser) and with `--no-default-features` (the string fallback parser), because the fallback build has a parser of its own.
+`make test` and `make lint` run with `--all-features` and `--no-default-features`. Both builds use the same shell lexer and invocation parser. The default build also checks the command structure with tree-sitter-bash. Without that check, command hooks receive `uncertain` instead of `complete`. Test both builds when changing command detection.
+
+The reasons behind significant design choices are in the [decision log](adr/README.md).

@@ -16,7 +16,7 @@ claw-hooks reads one hook event from stdin and answers in the calling agent's na
 | Option | Short | Description |
 |--------|-------|-------------|
 | `--format` | `-f` | Input format: `claude` (default), `cursor`, `windsurf`, `agy` (Antigravity CLI), `codex`, `grok` (Grok CLI), `devin` (Devin CLI / Devin Local) |
-| `--event` | `-e` | Hook event name (e.g. `PostToolUse`). For Antigravity CLI, whose payloads carry no event-name field and whose `PreToolUse` / `PostToolUse` are shape-identical. Omit for other agents |
+| `--event` | `-e` | Hook event name (e.g. `PostToolUse`; `postToolUse` and `post_tool_use` work too). For Antigravity CLI, whose payloads carry no event-name field and whose `PreToolUse` / `PostToolUse` are shape-identical. An unknown name has the same effect as leaving the option out. Omit for other agents |
 | `--config` | `-c` | Path to configuration file |
 | `--trace` | `-t` | Trace mode: write the raw input, parsed input, and output to stderr (not persisted to disk) |
 | `--path` | `-p` | `init` only: where to write the new config file (default `~/.config/claw-hooks/config.toml`) |
@@ -77,7 +77,11 @@ Uses the official Claude Code hooks specification:
 }
 ```
 
-Handled hook events: `PreToolUse`, `PostToolUse`, `Stop`, `SubagentStart`, and `SubagentStop`. Known lifecycle events outside claw-hooks' scope — including `Notification`, `PermissionRequest`, `UserPromptSubmit`, `SessionStart`, and `SessionEnd` — pass through without a decision.
+Handled hook events: `PreToolUse`, `PreSkillShellCommand`, `PostToolUse`, `Stop`, `SubagentStart`, and `SubagentStop`. Known lifecycle events outside claw-hooks' scope — including `Notification`, `PermissionRequest`, `UserPromptSubmit`, `SessionStart`, and `SessionEnd` — pass through without a decision.
+
+Managed Claude Code hooks can receive a [PostToolUse event for a failed call](https://code.claude.com/docs/en/hooks#posttooluse-input). For `Write`, `Edit`, `MultiEdit` and `NotebookEdit`, a nonempty string in `tool_response` indicates an error. claw-hooks returns `{}` without running extension hooks. A missing result or an object keeps normal processing.
+
+`PreSkillShellCommand` fires before a shell command that a skill or slash command injects while it loads. It carries the same `tool_name` and `tool_input.command` as `PreToolUse`, and the command goes through the same filters and command hook checkers. Claude Code accepts only a block on this event, so context from a checker is dropped.
 
 `stop_hook_active` is required on Claude `Stop`. If it is absent or mistyped, claw-hooks treats the payload as malformed, does not run stop hooks, and allows the session to terminate (`{}` + exit `0`). Defaulting an unreadable guard to `false` would run the hooks and could make a failing reported hook re-trigger `Stop` forever.
 
@@ -96,7 +100,7 @@ Uses the `hook_event_name` field for event detection:
 | `afterFileEdit` / `afterTabFileEdit` | `file_path` / `filePath` | PostToolUse + Write |
 | `stop` | — (`loop_count` is read when present) | Stop |
 
-Unsupported Cursor events, including non-shell `preToolUse` tools, pass through as an empty object (`{}`) rather than `{"permission":"allow"}`. Cursor merges hook responses from several sources and a higher-priority `allow` can override another hook's `deny`, so claw-hooks never votes to approve an event it did not inspect (`beforeReadFile`, `beforeMCPExecution`, `beforeTabFileRead`, `sessionStart`, `postToolUse`, …). Allowed commands return `{}` for the same reason.
+Unsupported Cursor events, including non-shell `preToolUse` tools, pass through as an empty object (`{}`) rather than `{"permission":"allow"}`. claw-hooks has not inspected them (`beforeReadFile`, `beforeMCPExecution`, `beforeTabFileRead`, `sessionStart`, `postToolUse`, …), so it has no basis for approving them, and some, such as `sessionStart`, define no `permission` field at all. Allowed commands return `{}` too, which leaves the decision to Cursor's own approval flow and to the other hooks. When several hooks answer, Cursor takes the strictest answer: any `deny` wins over `ask`, and `ask` over `allow`.
 
 Blocks are returned as `{"permission":"deny", …}` on stdout with exit code `0`. Cursor only consumes the stdout JSON when the hook exits `0`, so exiting `2` would discard the `user_message` that carries the "use safe-rm instead" guidance. Claude Code differs here: its current hook contract reads valid stdout JSON on every exit code, while exit `2` remains unconditionally blocking.
 
@@ -149,11 +153,11 @@ Required-field validation is limited to what claw-hooks actually uses for a deci
 | `stepIdx` without `toolCall`, or invocation fields | n/a | PostToolUse / invocation pass-through allow (out of claw-hooks scope) |
 | `executionNum` / `terminationReason` / `fullyIdle` | n/a | Stop |
 
-> **Extension hooks**: Antigravity's `PostToolUse` carries `toolCall` (`name` and `args`), so the edited path is recoverable from `args.TargetFile` for `write_to_file` / `replace_file_content` / `multi_replace_file_content`. Add `--event PostToolUse` to that hook entry — the payload is shape-identical to `PreToolUse`, so without the flag claw-hooks infers `PreToolUse` and the post-edit hooks stay inactive. The official output is fixed at `{}`, so formatters and linters run but their diagnostics can't be returned; run project-wide lint/typecheck as Stop hooks and surface failures via `"decision":"continue"` when you need the text. `PostToolUse` for `run_command` passes through — the command already ran, and blocking it afterwards is neither possible nor meaningful. The output JSON shapes are listed in [Input/Output Reference](#inputoutput-reference). Explicitly named unsupported events pass through as allow; an unidentifiable nameless payload fails closed because no event-specific response shape can be selected safely.
+> **Extension hooks**: Antigravity's `PostToolUse` carries `toolCall` (`name` and `args`), so the edited path is recoverable from `args.TargetFile` for `write_to_file` / `replace_file_content` / `multi_replace_file_content`. Add `--event PostToolUse` to that hook entry — the payload is shape-identical to `PreToolUse`, so without the flag claw-hooks infers `PreToolUse` and the post-edit hooks stay inactive. The official output is fixed at `{}`, so formatters and linters run but their diagnostics can't be returned; run project-wide lint/typecheck as Stop hooks and surface failures via `"decision":"continue"` when you need the text. `PostToolUse` for `run_command` passes through — the command already ran, and blocking it afterwards is neither possible nor meaningful. The output JSON shapes are listed in [Input/Output Reference](#inputoutput-reference). Explicitly named unsupported events pass through as allow; an unidentifiable nameless payload fails closed because no event-specific response shape can be selected safely. A nonempty [`error` string](https://antigravity.google/docs/hooks#posttooluse) skips the formatter and linter. An empty or omitted `error` allows both to run.
 
 ### Codex CLI (`--format codex`)
 
-Standard `hook_event_name` + `tool_name` + `tool_input` schema. `apply_patch`'s `tool_input.command` is parsed for the `*** Add/Update/Move to File:` headers to drive extension hooks (delete-only patches are skipped).
+Codex puts the patch in `tool_input.command`. Codex, Grok and Devin share the same path extraction for `apply_patch`. Each added or updated path is processed once. A `*** Move to:` header replaces the source with its destination. A `*** Delete File:` header removes that path even if an earlier step edited it. Adding it again puts it back in the list.
 
 Validation is limited to the fields claw-hooks actually reads: the event name, `tool_name` / `tool_input` (plus `tool_input.command` for `Bash` and the patch body for `apply_patch`), and `stop_hook_active` on `Stop`. The official docs present `session_id`, `cwd`, `model`, `transcript_path`, `turn_id`, and `permission_mode` as the shared fields you will usually see rather than as a strict schema — their own `SessionEnd` example payload omits `model` — so requiring them meant a single absent field could fail closed on every hook call. Out-of-scope pass-through events are not validated at all.
 
@@ -175,31 +179,41 @@ On `Stop`, `stop_hook_active: true` marks a continuing stop, handled as on Claud
 
 ### Grok CLI (`--format grok`)
 
-camelCase schema with an explicit `hookEventName` field:
+camelCase keys, with the event name in snake_case. Grok also sends Claude Code's snake_case keys as aliases, with the event name in PascalCase:
 
 ```jsonc
 {
-  "hookEventName": "PreToolUse",
+  "hookEventName": "pre_tool_use",
+  "hook_event_name": "PreToolUse",
   "sessionId": "…",
   "cwd": "/path/to/project",
   "workspaceRoot": "/path/to/project",
-  "toolName": "Bash",
+  "toolName": "run_terminal_command",
   "toolInput": { "command": "rm -rf /tmp/test" }
 }
 ```
 
-| hookEventName | `toolInput` shape | Internal Mapping |
+claw-hooks compares event names without case or separators, so `pre_tool_use` and `PreToolUse` are the same event.
+
+| Event | Tool | Internal Mapping |
 |---|---|---|
-| `PreToolUse` | `command` | BeforeCommand (the only event Grok lets a hook block) |
-| `PreToolUse` | file path, or neither | pass-through allow |
-| `PostToolUse` | `file_path` / `filePath` | AfterFileEdit (extension hooks) |
-| `PostToolUse` | `command`, or neither | pass-through allow |
-| `Stop` | n/a | Stop |
-| `SessionStart` / `SessionEnd` / `UserPromptSubmit` / `PostToolUseFailure` / `PermissionDenied` / `StopFailure` / `Notification` / `PreCompact` / `PostCompact` | n/a | pass-through allow |
+| `PreToolUse` | Any tool whose `toolInput` has a `command` (`run_terminal_command`, `monitor`, `Shell`, …) | BeforeCommand |
+| `PreToolUse` | Any other tool | pass-through allow |
+| `PostToolUse` | Editing tools: `search_replace`, `hashline_edit`, `write`, `edit`, `StrReplace`, `EditNotebook`, and Claude Code's `Write` / `Edit` / `MultiEdit` / `NotebookEdit` | AfterFileEdit (extension hooks) |
+| `PostToolUse` | `apply_patch` | AfterFileEdit for each file in `toolInput.patch` |
+| `PostToolUse` | Any other tool | pass-through allow |
+| `Stop` with `reason: "end_turn"`, or without `reason` | n/a | Stop |
+| `Stop` with any other `reason` (the session is ending) | n/a | pass-through allow |
+| `SubagentStart` / `SubagentStop` (alias `SubagentEnd`) | n/a | Subagent notification |
+| Every other event | n/a | pass-through allow |
 
-claw-hooks dispatches on the **shape of `toolInput`, not on `toolName`**. Grok states that it maps Claude tool names such as `Bash` and `Edit` onto its own, but the mapped names are not part of the published spec, so matching by name would let an unanticipated shell tool slip past the command filter. A payload carrying `command` therefore goes to the command filters and one carrying `file_path` / `filePath` goes to the extension hooks; anything else passes through. `toolName` and `toolInput` are both **optional** for the same reason: neither is what the decision is made from, so requiring them would deny unrelated tool calls (a tool without arguments omits `toolInput` entirely), and `PreToolUse` is the one path where claw-hooks can hard-block on Grok. Legacy snake_case keys (`hook_event_name`, `session_id`, `tool_name`, `tool_input`) are accepted as well, because Grok also reads Claude Code and Cursor hook files.
+**Commands are recognized by `toolInput.command`, edits by tool name.** A shell tool under a name claw-hooks does not know is still checked, because the `command` is what matters. A shell tool it does know (`run_terminal_command`, `Shell`, `Bash`) fails closed when the `command` cannot be read. Edits cannot be recognized by their file path, because reading tools send one too, and a formatter must not rewrite a file the agent only read. The path of an edit is read from `file_path`, `filePath`, `path`, `target_notebook`, or `notebook_path`. A tool without arguments sends no `toolInput`, which is not an error.
 
-Grok's contract is fail-open: exit `0` allows, exit `2` denies, and every other outcome — timeout, crash, malformed stdout — records a failure but lets the tool call proceed. claw-hooks therefore blocks with the deny JSON **and** exit code `2` so the decision holds under either interpretation, and never exits `1` on a fail-closed path. Allowed commands return `{}` rather than an `allow` decision, since `deny` is the only documented `decision` value.
+**A blocked command gets the deny JSON and exit code `2`.** Grok reads exit `2` as an explicit deny and lets the tool call proceed after any other failure (timeout, crash, malformed stdout), so the block holds whichever of the two it reads. For the same reason claw-hooks never exits `1` on a fail-closed path. Every other response has the same shape as on Claude Code and exits `0`: lint output as `additionalContext` on `PostToolUse`, a failed reported stop hook as `decision: "block"` on `Stop`.
+
+**`stopHookActive: true` marks a continuing stop**, handled as on Claude Code (see [Continuing Stops](#continuing-stops)). When the value is not a boolean, claw-hooks lets the stop through without running stop hooks. A `Stop` with a `subagentType` comes from a subagent and is classified as delegated (`session_scope`). Grok fires one more `Stop` when the session ends, but cancels its hooks after 1.5 seconds and ignores their output. claw-hooks runs no stop hooks there, since an auto-commit, for example, would only be cut off halfway.
+
+Grok also runs the hooks in Claude Code's settings files and sends them this same payload. `--format claude` recognizes it by `hookEventName`, reads it by the rules above, and answers in the Claude Code format, which Grok accepts.
 
 ### Devin (`--format devin`)
 
@@ -210,7 +224,7 @@ Reads `hook_event_name`. `PreToolUse` / `PermissionRequest` inspect `exec`'s `to
 ```mermaid
 graph LR
     subgraph Before Command
-        CC1[Claude: PreToolUse + Bash]
+        CC1[Claude: PreToolUse / PreSkillShellCommand + Bash]
         CU1[Cursor: preToolUse Shell / beforeShellExecution]
         WS1[Windsurf: pre_run_command]
         AG1[Antigravity: PreToolUse + run_command]
@@ -233,7 +247,7 @@ graph LR
         WS2[Windsurf: post_write_code]
         AG2[Antigravity: PostToolUse + TargetFile]
         CX2[Codex: PostToolUse + apply_patch]
-        GR2[Grok: PostToolUse + file path]
+        GR2[Grok: PostToolUse + edit tool / apply_patch]
         DV2[Devin: PostToolUse + edit / write / apply_patch]
     end
     CH2["🔧 Run commands by extension<br>then the * key (all files)"]
@@ -264,7 +278,7 @@ graph LR
     DV3 --> CH3
 ```
 
-Codex `PostToolUse` with `Bash` is omitted from the "After File Save" flow because it is command-output feedback. Only `apply_patch` payloads are treated as file-write events. Antigravity CLI joins the "After File Save" flow only when its hook entry passes `--event PostToolUse`; claw-hooks recovers the edited path from `toolCall.args.TargetFile`. Its output remains fixed at `{}`, so use Stop hooks when the lint text itself must reach the agent. Grok CLI appears in all three groups, but only its `PreToolUse` can block; the other two are post-hooks whose output Grok ignores, so their work is real but their feedback is not.
+Codex `PostToolUse` with `Bash` is omitted from the "After File Save" flow because it is command-output feedback. Only `apply_patch` payloads are treated as file-write events. Antigravity CLI joins the "After File Save" flow only when its hook entry passes `--event PostToolUse`; claw-hooks recovers the edited path from `toolCall.args.TargetFile`. Its output remains fixed at `{}`, so use Stop hooks when the lint text itself must reach the agent.
 
 ## Input/Output Reference
 
@@ -273,6 +287,7 @@ Stdin: the agent's native hook JSON (see [Format Detection Logic](#format-detect
 | Agent | Event | Allow | Block / fail-closed |
 |---|---|---|---|
 | Claude Code | PreToolUse | `{}` (no decision — the normal permission flow still applies), or `…additionalContext:"…"`, still without a decision, when a command hook returns context | `…permissionDecision:"deny", permissionDecisionReason:"…"` (exit 0). Parse errors: plain text on **stderr**, exit 2 |
+| Claude Code | PreSkillShellCommand | `{}` | The same as PreToolUse, with `hookEventName:"PreSkillShellCommand"` |
 | Claude Code | PostToolUse | `{}` or `…additionalContext:"…"` (lint feedback) | `{"decision":"block","reason":"…"}` |
 | Claude Code | Stop | `{}`, or `{"systemMessage":"…"}` when a scheduled stop hook retry failed or was skipped (a warning for the user with no decision, so Claude still stops) | `{"decision":"block","reason":"…"}` |
 | Cursor | preToolUse / beforeShellExecution | `{}` | `{"permission":"deny","user_message":"…","agent_message":"…"}` (exit 0 — Cursor reads the stdout JSON only on exit 0) |
@@ -284,16 +299,17 @@ Stdin: the agent's native hook JSON (see [Format Detection Logic](#format-detect
 | Antigravity | PostToolUse / PreInvocation / PostInvocation | `{}` | `{}` (spec defines no block path) |
 | Antigravity | Stop | `{"decision":"stop"}` | `{"decision":"continue","reason":"…"}` (re-enters the agent loop, `reason` injected as a system message) |
 | Codex CLI | any | `{}` or `…additionalContext:"…"`; on Stop, `{"systemMessage":"…"}` as on Claude Code | PreToolUse: `…permissionDecision:"deny",…`. PermissionRequest: `…decision:{behavior:"deny",message:"…"}`. PostToolUse / Stop: `{"decision":"block","reason":"…"}` |
-| Grok CLI | PreToolUse | `{}` | `{"decision":"deny","reason":"…"}` **and** exit 2 |
-| Grok CLI | PostToolUse / Stop / other events | `{}` | `{}` (post-hook stdout is ignored; cannot block) |
+| Grok CLI | PreToolUse | `{}`, or `…additionalContext:"…"` when a command hook returns context | `{"decision":"deny","reason":"…"}` **and** exit 2 |
+| Grok CLI | PostToolUse | `{}` or `…additionalContext:"…"` (lint feedback) | `{"decision":"block","reason":"…"}` |
+| Grok CLI | Stop | `{}`, or `{"systemMessage":"…"}` as on Claude Code | `{"decision":"block","reason":"…"}` |
 | Devin | PreToolUse / PermissionRequest / Stop | `{}` | `{"decision":"block","reason":"…"}` |
 | Devin | PostToolUse | `{}` or `…additionalContext:"…"` | `{"decision":"block","reason":"…"}` |
 
-`additionalContext` carries lint feedback to Claude `PostToolUse` and Codex `PostToolUse`, and command hook context to Claude `PreToolUse` and Codex `PreToolUse`. Windsurf has no such field, so `post_write_code` findings go out as exit 2 + stderr. Antigravity has no `additionalContext` channel — emit lint feedback via Stop `"decision":"continue"` instead. Grok CLI has no channel at all for post-hooks: the tools run, but their output stays out of the transcript.
+`additionalContext` carries lint feedback on `PostToolUse` (Claude Code, Codex CLI, Grok CLI, and Devin) and command hook context on `PreToolUse` (Claude Code, Codex CLI, and Grok CLI). Windsurf has no such field, so `post_write_code` findings go out as exit 2 + stderr. Antigravity has no `additionalContext` channel — emit lint feedback via Stop `"decision":"continue"` instead.
 
-`systemMessage` appears only on an allowed `Stop` for Claude Code and Codex CLI, and never together with `decision`. It is a warning shown to the user, not a decision: it approves nothing and does not keep the agent working, so claw-hooks uses it to tell the user that a scheduled stop hook retry failed or was skipped (see [Continuing Stops](#continuing-stops)). The notice is meant for the user, since the agent is stopping and a message to it would only ask it to keep going.
+`systemMessage` appears only on an allowed `Stop` for Claude Code, Codex CLI, and Grok CLI, and never together with `decision`. It is a warning shown to the user, not a decision: it approves nothing and does not keep the agent working, so claw-hooks uses it to tell the user that a scheduled stop hook retry failed or was skipped (see [Continuing Stops](#continuing-stops)). The notice is meant for the user, since the agent is stopping and a message to it would only ask it to keep going.
 
-claw-hooks never emits an `allow` decision for Claude Code, Cursor, or Grok CLI. `{}` + exit `0` (or `{"systemMessage":"…"}` on a Claude Code or Codex CLI `Stop`) means "claw-hooks has no objection", so the agent's own permission prompts and rules still decide. Antigravity's event schemas require explicit decisions: safe `PreToolUse` returns `"allow"`, while an allowed Stop returns the non-continuing value `"stop"`.
+claw-hooks never emits an `allow` decision for Claude Code, Cursor, or Grok CLI. `{}` + exit `0` (or `{"systemMessage":"…"}` on a Claude Code, Codex CLI, or Grok CLI `Stop`) means "claw-hooks has no objection", so the agent's own permission prompts and rules still decide. Antigravity's event schemas require explicit decisions: safe `PreToolUse` returns `"allow"`, while an allowed Stop returns the non-continuing value `"stop"`.
 
 ### Continuing Stops
 
@@ -303,10 +319,10 @@ A *continuing* stop is one that follows a Stop hook's block: the agent was kept 
 |---|---|---|---|
 | Claude Code | `stop_hook_active: true` | Yes, when `session_id` is present | To the user, as `systemMessage` |
 | Codex CLI | `stop_hook_active: true` | Yes, when `session_id` is present | To the user, as `systemMessage` |
+| Grok CLI | `stopHookActive: true` | Yes, when `sessionId` is present | To the user, as `systemMessage` |
 | Cursor | `loop_count` of `1` (`2` or more always skips) | Yes, when `conversation_id` is present | Only in the debug log |
 | Windsurf | Not signalled | No | — |
 | Antigravity CLI | Not signalled | No | — |
-| Grok CLI | Not signalled | No | — |
 | Devin | `stop_hook_active: true` | No | — |
 
 A retry is scheduled only for the main session. Before any of this, the environment variable `CLAW_HOOKS_STOP_ACTIVE`, which claw-hooks sets for its own stop hook processes, still makes every stop hook skip, so a stop hook that drives an agent cannot start another round of stop hooks, retry or not.
@@ -320,20 +336,20 @@ A retry is scheduled only for the main session. Before any of this, the environm
 | Windsurf | `0` | `2` (BeforeCommand writes plain text to stderr; AfterFileEdit uses the same channel to report lint findings without blocking; Stop stays `0`) | `2` (`pre_run_command` only; post-hooks return `{}` + `0`) |
 | Antigravity CLI | `0` (decision in stdout JSON) | `0` (decision in stdout JSON) | `0` + event-specific deny JSON |
 | Codex CLI | `0` (decision in stdout JSON) | `0` (decision in stdout JSON) | `0` + event-specific deny/block JSON (non-zero is treated as hook infra failure and discarded) |
-| Grok CLI | `0` | `2` + deny JSON in stdout (PreToolUse only; other events return `0`) | `2` (never `1` — Grok treats anything other than `2` as fail-open) |
+| Grok CLI | `0` | `2` + deny JSON in stdout on `PreToolUse`; `0` on every other event (decision in stdout JSON) | `2` (never `1` — Grok treats anything other than `2` as fail-open) |
 | Devin | `0` | `0` (block JSON) | `2` + block JSON |
 
 The "fail-closed parse error" column applies to the pre-execution gates only. Every other event — stop events, post-edit hooks, and the lifecycle events claw-hooks passes through — returns a neutral `{}` + exit `0` instead of the deny shown above. See below.
 
 ### Fail-Closed Behavior
 
-**Pre-execution gates fail closed.** When the payload cannot be parsed, stdin is empty or oversized, or a field claw-hooks actually reads is missing, the command-blocking events (`PreToolUse`, `beforeShellExecution`, `pre_run_command`, `PermissionRequest`) return the agent's native deny response. A broken hook never turns into a silent approval.
+**Pre-execution gates fail closed.** When the payload cannot be parsed, stdin is empty or oversized, or a field claw-hooks actually reads is missing, the command-blocking events (`PreToolUse`, `PreSkillShellCommand`, `beforeShellExecution`, `pre_run_command`, `PermissionRequest`) return the agent's native deny response. A broken hook never turns into a silent approval.
 
 **A broken config denies too, instead of disabling protection.** If the TOML config fails to load or validate, claw-hooks answers with that same deny response, writes the diagnostic to stderr, and suggests running `claw-hooks check`. It does not exit `1` with empty stdout — Codex CLI and Antigravity CLI read that as "the hook failed, ignore its decision", so one typo in `config.toml` would switch off command blocking entirely. Logging is diagnostics rather than a control, so a logger that cannot be initialized only prints a warning and claw-hooks keeps running without logs.
 
-**Stop events allow instead.** On a stop event, "block" does not mean deny — it means *don't stop, here is a new prompt*: `decision:"block"` for Claude Code and Codex CLI, `decision:"continue"` for Antigravity CLI, and Cursor's `followup_message` is auto-submitted as the next user message. Returning that for a malformed payload or a broken config is self-sustaining: fail → continue → `Stop` fires again → same failure. None of the loop guards (`stop_hook_active`, `loop_count`, `CLAW_HOOKS_STOP_ACTIVE`) can break the cycle, because all of them only engage after a successful parse. Stop is not a pre-execution gate, so claw-hooks returns the event-specific stop-allow response + exit `0` (`{"decision":"stop"}` for Antigravity, `{}` for the other agents). This adds no new side effects, whereas auto-continuing would invite more tool calls.
+**Stop events allow instead.** On a stop event, "block" does not mean deny — it means *don't stop, here is a new prompt*: `decision:"block"` for Claude Code, Codex CLI, Grok CLI, and Devin, `decision:"continue"` for Antigravity CLI, and Cursor's `followup_message` is auto-submitted as the next user message. Returning that for a malformed payload or a broken config is self-sustaining: fail → continue → `Stop` fires again → same failure. None of the loop guards (`stop_hook_active`, `stopHookActive`, `loop_count`, `CLAW_HOOKS_STOP_ACTIVE`) can break the cycle, because all of them only engage after a successful parse. Stop is not a pre-execution gate, so claw-hooks returns the event-specific stop-allow response + exit `0` (`{"decision":"stop"}` for Antigravity, `{}` for the other agents). This adds no new side effects, whereas auto-continuing would invite more tool calls.
 
-**Events claw-hooks never inspects allow too.** Denying an event whose contents claw-hooks never looks at buys no safety and costs real work: a `UserPromptSubmit` deny erases the user's prompt, a Codex `PostToolUse` deny replaces the actual tool output with the hook's message, and Cursor's `beforeReadFile` carries the whole file body — so a large file trivially exceeds the 4 MiB stdin limit and the read would be blocked by a tool that has no opinion on reads. Windsurf's post-hooks and every Grok event except `PreToolUse` cannot block at all, so a deny there only injects a spurious error. These all return `{}` + exit `0`.
+**Events claw-hooks never inspects allow too.** Denying an event whose contents claw-hooks never looks at buys no safety and costs real work: a `UserPromptSubmit` deny rejects the user's prompt, a Codex `PostToolUse` deny replaces the actual tool output with the hook's message, and Cursor's `beforeReadFile` carries the whole file body — so a large file trivially exceeds the 4 MiB stdin limit and the read would be blocked by a tool that has no opinion on reads. Windsurf's post-hooks cannot block at all, so a deny there only injects a spurious error. These all return `{}` + exit `0`.
 
 **An unidentifiable payload still blocks.** The rules above are keyed on the event name. When the payload is damaged badly enough that claw-hooks cannot recover the event name, it falls back to the deny response — so a truncated or oversized `PreToolUse` is still blocked.
 
@@ -345,7 +361,7 @@ A command hook (`[[command_hooks]]`, see [Configuration](configuration.md#comman
 
 ### When Checkers Run
 
-Checkers run only for shell tool calls (`Bash` / `PowerShell`) on the events in the "Before Command" group of the [event mapping](#event-mapping-summary), and on Codex CLI's `PermissionRequest`. They run after the built-in `rm` / `kill` / `dd` filters and the custom filters, so a command that one of those blocks never reaches a checker.
+Checkers run only for shell tool calls (`Bash` / `PowerShell`) on the events in the "Before Command" group of the [event mapping](#event-mapping-summary), and on `PermissionRequest` (Codex CLI and Devin). They run after the built-in `rm` / `kill` / `dd` filters and the custom filters, so a command that one of those blocks never reaches a checker.
 
 Calls are checked in the order they appear in the command, and several hooks matching the same call run in config order. A check with the same hook and the same input as an earlier one is not repeated. The first block ends the event: later checkers do not run, and any context collected so far is dropped.
 
@@ -377,13 +393,13 @@ claw-hooks writes one line of JSON to the checker's stdin and closes it.
 | Field | Meaning |
 |---|---|
 | `version` | Always `1` |
-| `agent` | The agent that sent the event: `claude-code`, `codex`, `cursor`, `windsurf`, `antigravity`, or `grok` |
-| `event` | claw-hooks' own name for the event: `PreToolUse` for every agent's pre-execution command event (Cursor's `beforeShellExecution` and Windsurf's `pre_run_command` included), `PermissionRequest` for Codex CLI's `PermissionRequest` |
+| `agent` | The agent that sent the event: `claude-code`, `codex`, `cursor`, `windsurf`, `antigravity`, `grok`, or `devin`. It follows `--format`, so a Grok event that arrives through Claude Code's settings is `claude-code` |
+| `event` | claw-hooks' own name for the event: `PreToolUse` for every agent's pre-execution command event (Cursor's `beforeShellExecution`, Windsurf's `pre_run_command`, and Claude Code's `PreSkillShellCommand` included), `PermissionRequest` for `PermissionRequest` on Codex CLI and Devin |
 | `tool_name` | `Bash` or `PowerShell` |
 | `session_id` | The agent's session ID, or `null` |
 | `cwd` | The directory the command runs in, as reported by the agent. If the agent reports none, claw-hooks' own working directory; `null` if that cannot be read either |
 | `analysis` | `complete` or `uncertain` (see below) |
-| `context_delivery` | Whether stdout on exit `0` reaches the agent: `true` for Claude Code and Codex CLI on `PreToolUse`, `false` otherwise. A checker can use it to skip writing context that would be dropped |
+| `context_delivery` | Whether stdout on exit `0` reaches the agent: `true` on `PreToolUse` of Claude Code, Codex CLI, and Grok CLI, `false` otherwise (`PreSkillShellCommand` included). A checker can use it to skip writing context that would be dropped |
 | `argv` | The words of the call, program name first. Each element has `value`, `static` and `cardinality` |
 | `stdin` | What the call reads on standard input (see below) |
 
@@ -419,9 +435,10 @@ Arithmetic expansions (`$((…))` and the legacy bash `$[…]`) and an unquoted 
 
 | Agent | Context from exit `0` |
 |---|---|
-| Claude Code | `PreToolUse`: `{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"…"}}` with no `permissionDecision`, so the normal permission flow still applies |
+| Claude Code | `PreToolUse`: `{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"…"}}` with no `permissionDecision`, so the normal permission flow still applies. `PreSkillShellCommand`: dropped, and `{}` is returned |
 | Codex CLI | `PreToolUse`: the same shape. `PermissionRequest`: dropped, and `{}` is returned |
-| Cursor, Windsurf, Antigravity CLI, Grok CLI | Dropped; the usual allow response is returned |
+| Grok CLI | `PreToolUse`: the same shape |
+| Cursor, Windsurf, Antigravity CLI, Devin | Dropped; the usual allow response is returned |
 
 Blocks work on every agent and use the same deny response as the built-in filters (see [Input/Output Reference](#inputoutput-reference)). Context is returned only when no checker blocked the command.
 

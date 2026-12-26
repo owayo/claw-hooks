@@ -1,20 +1,28 @@
 //! カスタムコマンドフィルターの実装。
 
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
+use tracing::warn;
 
-use super::Filter;
-use crate::domain::parser::{ShellParser, command_key};
-use crate::domain::{Decision, HookEvent, HookInput, ToolInput};
+use super::{Filter, UNINSPECTABLE_COMMAND_MESSAGE};
+use crate::config::CustomFilter;
+use crate::domain::invocation::Invocation;
+use crate::domain::parser::{analyze_command, command_basename, command_key};
+use crate::domain::{Decision, HookInput};
 
-/// カスタムコマンドマッチングのフィルターモード。
+/// 規則とコマンドの照合のしかた。
 enum FilterMode {
-    /// 正規表現ベースのパターンマッチング（command フィールドが正規表現）
-    Regex(Regex),
-    /// 正規表現コマンド名 + 引数マッチング
+    /// `command` だけの規則。コマンド名から始まる文字列の先頭と照合する。
+    Regex {
+        regex: Regex,
+        /// 書かれたままのパターンと、それを小文字にしたもの。
+        pattern: String,
+        lower_pattern: String,
+    },
+    /// `args` もある規則。`command` はコマンド名の全体と、`args` は続く引数と照合する。
     Args { command: Regex, args: Vec<String> },
 }
 
-/// カスタムコマンドパターンのフィルター。
+/// 利用者が定義した規則 1 件。
 ///
 /// 2つのモードをサポート:
 /// 1. 正規表現モード: `command` のみ指定時、正規表現パターンとして扱う
@@ -25,7 +33,23 @@ pub struct CustomCommandFilter {
 }
 
 impl CustomCommandFilter {
-    /// 正規表現パターンで新しい CustomCommandFilter を作成する。
+    /// 設定の 1 項目から規則を作る。
+    ///
+    /// 設定の検証もこれを使う。検証と実行で正規表現の組み立て方が違うと、検証を通った規則が
+    /// 実行時に作れず、黙って効かなくなる。
+    ///
+    /// # エラー
+    ///
+    /// `command` が有効な正規表現でない場合エラーを返す。
+    pub fn from_config(filter: &CustomFilter) -> Result<Self, regex::Error> {
+        if filter.args.is_empty() {
+            Self::new(&filter.command, filter.message.clone())
+        } else {
+            Self::with_args(&filter.command, filter.args.clone(), filter.message.clone())
+        }
+    }
+
+    /// 正規表現モードの規則を作る。
     ///
     /// パターンはコマンド文字列の先頭に自動アンカーされ、
     /// 引数ではなくコマンド名にマッチすることを保証する。
@@ -35,22 +59,17 @@ impl CustomCommandFilter {
     ///
     /// パターンが有効な正規表現でない場合エラーを返す。
     pub fn new(pattern: &str, message: String) -> Result<Self, regex::Error> {
-        // コマンド名にマッチするよう先頭にアンカーする。
-        //
-        // 非キャプチャグループで包むのは、正規表現の交替 `|` がトップレベルで最も
-        // 優先度が低いため。`format!("^{}", pattern)` だと `npm install|yarn add` が
-        // `(^npm install)|(yarn add)` と解釈され、右辺にアンカーが掛からない。
-        // その結果 `git commit -m "fix yarn add"` のような無関係なコマンドまで
-        // ブロックされ、doc が約束する「コマンド名にマッチする」保証が破れていた。
-        let anchored_pattern = format!("^(?:{})", pattern);
-        let regex = Regex::new(&anchored_pattern)?;
         Ok(Self {
-            mode: FilterMode::Regex(regex),
+            mode: FilterMode::Regex {
+                regex: anchored(pattern, "", false)?,
+                pattern: pattern.to_string(),
+                lower_pattern: pattern.to_ascii_lowercase(),
+            },
             message,
         })
     }
 
-    /// 正規表現コマンド + 引数マッチングで新しい CustomCommandFilter を作成する。
+    /// 引数モードの規則を作る。
     ///
     /// コマンド名が `command` 正規表現にマッチし、かつ `args` のいずれかが
     /// 最初の引数として存在する場合にマッチする。
@@ -74,202 +93,207 @@ impl CustomCommandFilter {
         args: Vec<String>,
         message: String,
     ) -> Result<Self, regex::Error> {
-        // コマンド名全体にマッチするようアンカー付きで正規表現をコンパイル
-        let anchored = format!("^(?:{})$", command);
-        let regex = Regex::new(&anchored)?;
         Ok(Self {
             mode: FilterMode::Args {
-                command: regex,
+                command: anchored(command, "$", true)?,
                 args,
             },
             message,
         })
     }
 
-    /// パターンマッチング用にコマンド文字列からクォートされた内容を除去する。
-    /// `echo "yarn"` のような誤検知を防止する。
-    fn strip_quoted_content(s: &str) -> String {
-        let mut result = String::new();
-        let mut in_single_quote = false;
-        let mut in_double_quote = false;
-        let mut chars = s.chars().peekable();
-
-        while let Some(c) = chars.next() {
-            if c == '\\' && !in_single_quote {
-                // エスケープされた文字をスキップ
-                chars.next();
-                continue;
-            }
-
-            if c == '\'' && !in_double_quote {
-                in_single_quote = !in_single_quote;
-                continue;
-            }
-
-            if c == '"' && !in_single_quote {
-                in_double_quote = !in_double_quote;
-                continue;
-            }
-
-            if !in_single_quote && !in_double_quote {
-                result.push(c);
-            }
-        }
-
-        result
-    }
-
-    /// コマンド文字列の先頭トークンだけを `command_key` で正規化した変形を返す。
-    ///
-    /// 組み込みフィルター（rm/kill/dd）は `command_key` を通すので `/bin/rm` を捕まえるが、
-    /// カスタムフィルターだけ生の文字列で照合していたため、`npm` をブロックしていても
-    /// `/usr/bin/npm` で素通りできた。パターンはコマンド名先頭にアンカーされる仕様なので、
-    /// 先頭トークンを basename 化した文字列でも照合すればこの抜け道を塞げる。
-    ///
-    /// 正規化しても内容が変わらない場合（既に `npm` 等）は `None` を返し、
-    /// 同じ文字列を二度照合しない。
-    fn command_key_variant(stripped: &str) -> Option<String> {
-        let trimmed = stripped.trim_start();
-        let head_len = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
-        let (head, rest) = trimmed.split_at(head_len);
-        if head.is_empty() {
-            return None;
-        }
-        let key = command_key(head);
-        if key == head {
-            return None;
-        }
-        Some(format!("{}{}", key, rest))
-    }
-
-    /// 正規表現モードでコマンド文字列がマッチするか判定する。
-    ///
-    /// 元の文字列と、コマンド名を basename 化した文字列の両方で照合する。
-    /// 両方見るのは、利用者が `command = "/usr/bin/npm"` のようにパスを含む
-    /// パターンを書いている可能性があるため（正規化側だけにすると従来マッチして
-    /// いたものを取りこぼす = 緩和方向の変更になる）。
-    /// シェルの quote removal 後の形（実際に argv へ渡る並び）へ正規化する。
-    ///
-    /// [`Self::strip_quoted_content`] はクォートの**中身ごと**落とすため、
-    /// `npm "install" lodash` / `npm 'install' lodash` / `npm in\stall lodash` が
-    /// すべて `npm  lodash` に潰れていた。シェルが実際に実行するのは
-    /// `npm install lodash` なので、判定対象と実行内容が食い違い、引用符を 1 組
-    /// 足すだけでカスタムフィルターを回避できた（組み込みの rm/kill/dd は
-    /// コマンド名しか見ないため影響を受けない）。
-    ///
-    /// 両方の形で照合することで、`echo "yarn"` の引用内をコマンドとみなさない
-    /// 誤検知防止を保ったまま、この回避経路を塞ぐ。パターンはコマンド名先頭に
-    /// アンカーされるため、引数位置へ移った語が誤ってマッチすることはない。
-    fn quote_removed_command(cmd: &str) -> String {
-        crate::domain::parse_shell_tokens(cmd).join(" ")
-    }
-
-    fn matches_regex(&self, command: &str, pattern: &Regex) -> bool {
-        let mut parser = ShellParser::new();
-        let command_strings = parser.extract_command_strings(command);
-
-        command_strings.iter().any(|cmd| {
-            [
-                Self::strip_quoted_content(cmd),
-                Self::quote_removed_command(cmd),
-            ]
-            .iter()
-            .any(|candidate| {
-                pattern.is_match(candidate)
-                    || Self::command_key_variant(candidate)
-                        .is_some_and(|normalized| pattern.is_match(&normalized))
-            })
-        })
-    }
-
-    /// 引数モードでコマンド文字列がマッチするか判定する。
-    fn matches_args(
-        &self,
-        input_command: &str,
-        target_cmd: &Regex,
-        target_args: &[String],
-    ) -> bool {
-        let mut parser = ShellParser::new();
-        let command_strings = parser.extract_command_strings(input_command);
-
-        for cmd_str in command_strings {
-            let stripped: Vec<String> = Self::strip_quoted_content(&cmd_str)
-                .split_whitespace()
-                .map(str::to_string)
-                .collect();
-            // quote removal 後（シェルが実際に argv へ渡す並び）でも照合する。
-            // これが無いと `npm "install" lodash` が引数モードの判定をすり抜ける
-            // （`quote_removed_command` の説明を参照）。
-            let unquoted = crate::domain::parse_shell_tokens(&cmd_str);
-
-            for parts in [&stripped, &unquoted] {
-                let Some(head) = parts.first() else {
-                    continue;
-                };
-
-                // コマンド名が正規表現にマッチするか判定する。
-                // 生のトークンと `command_key` 正規化後（basename / 実行拡張子 / 小文字化）の
-                // 両方を見る。正規化後だけにすると `command = "/usr/bin/npm"` のような
-                // パス込みのパターンを取りこぼすため、両方で照合して従来の一致を保つ。
-                let normalized = command_key(head);
-                if !target_cmd.is_match(head) && !target_cmd.is_match(&normalized) {
-                    continue;
-                }
-
-                // 引数未指定の場合、コマンドの使用すべてにマッチ
-                if target_args.is_empty() {
-                    return true;
-                }
-
-                // 複数語のサブコマンドも、コマンド直後の引数列として照合する。
-                if target_args.iter().any(|arg| {
-                    let wanted: Vec<&str> = arg.split_whitespace().collect();
-                    !wanted.is_empty()
-                        && (parts.get(1) == Some(arg)
-                            || parts.len() > wanted.len()
-                                && parts[1..=wanted.len()]
-                                    .iter()
-                                    .map(String::as_str)
-                                    .eq(wanted.iter().copied()))
-                }) {
-                    return true;
-                }
-            }
-        }
-
-        false
-    }
-
-    /// コマンド文字列がフィルターにマッチするか判定する。
-    fn matches(&self, command: &str) -> bool {
+    /// 呼び出しが規則に当てはまるか。
+    fn matches_forms(&self, forms: &CommandForms) -> bool {
         match &self.mode {
-            FilterMode::Regex(pattern) => self.matches_regex(command, pattern),
-            FilterMode::Args { command: cmd, args } => self.matches_args(command, cmd, args),
+            FilterMode::Regex {
+                regex,
+                pattern,
+                lower_pattern,
+            } => {
+                // 大文字小文字だけが違う名前は、パターンの綴りに直して照合する。パターン全体を
+                // 大文字小文字の区別なしで照合すると、`-F` と `-f` のような引数まで混同する。
+                let respelled = lower_pattern
+                    .match_indices(&forms.key)
+                    .map(|(start, _)| &pattern[start..start + forms.key.len()])
+                    .filter(|_| !forms.key.is_empty());
+                forms.names().chain(respelled).any(|name| {
+                    forms
+                        .tails
+                        .iter()
+                        .any(|tail| regex.is_match(&format!("{name}{tail}")))
+                })
+            }
+            FilterMode::Args { command, args } => {
+                forms.names().any(|name| command.is_match(name))
+                    // 引数未指定の場合、コマンドの使用すべてにマッチ
+                    && (args.is_empty() || args.iter().any(|arg| forms.starts_with_args(arg)))
+            }
         }
     }
 }
 
-impl Filter for CustomCommandFilter {
-    fn applies_to(&self, input: &HookInput) -> bool {
-        // コマンド実行前/承認前イベントのシェルツール（Bash / PowerShell）にのみ適用
-        if !matches!(
-            input.event,
-            HookEvent::BeforeCommand | HookEvent::PermissionRequest
-        ) || !input.is_shell_tool()
-        {
-            return false;
-        }
+/// 規則のパターンを、先頭（`suffix` が `$` なら末尾も）を固定した正規表現にする。
+///
+/// 非キャプチャグループで包むのは、正規表現の交替 `|` がトップレベルで最も優先度が低いため。
+/// 包まないと `npm install|yarn add` の右辺にアンカーが掛からず、`git commit -m "fix yarn add"`
+/// のような無関係なコマンドまで一致する。
+fn anchored(pattern: &str, suffix: &str, ignore_case: bool) -> Result<Regex, regex::Error> {
+    // 包む前の形も確かめる。`a)|(b` のように、包んだときだけ括弧が対応するものを弾くため。
+    Regex::new(pattern)?;
+    let build = |separator: &str| {
+        RegexBuilder::new(&format!("^(?:{pattern}{separator}){suffix}"))
+            .case_insensitive(ignore_case)
+            .build()
+    };
+    // `(?x)` のパターンがコメントで終わると、閉じ括弧までコメントになる。そのときは改行を挟む。
+    build("").or_else(|_| build("\n"))
+}
 
-        if let ToolInput::Bash(bash) = &input.tool_input {
-            return self.matches(&bash.command);
-        }
+/// 呼び出し 1 つを、規則と照合する形にしたもの。
+struct CommandForms {
+    /// クォートを外したコマンド名。パスを含む規則（`/usr/bin/npm`）とも照合する。
+    name: String,
+    /// パスと実行ファイルの拡張子を除いたコマンド名。
+    basename: String,
+    /// さらに小文字にしたコマンド名。
+    key: String,
+    /// クォートを外した引数。
+    args: Vec<String>,
+    /// コマンド名の後ろに続く文字列（空白を含む）。
+    tails: Vec<String>,
+}
 
-        false
+impl CommandForms {
+    fn new(invocation: &Invocation) -> Option<Self> {
+        let (name, args) = invocation.words.split_first()?;
+        // 実行時に足される引数は書かれた文字列ではないので、照合しない。
+        let args: Vec<_> = args.iter().filter(|word| !word.raw.is_empty()).collect();
+        let tail_of = |words: &mut dyn Iterator<Item = &str>| {
+            words.fold(String::new(), |tail, word| tail + " " + word)
+        };
+        // 照合の対象は、シェルが実際に渡すクォートを外した並び。クォートの中身を除いた並びでも
+        // 照合するのは、`git commit -m ".*"$` のように引用の外だけを見る規則のため。
+        let mut tails = vec![tail_of(&mut args.iter().map(|word| word.text.as_str()))];
+        if args.iter().any(|word| word.raw != word.text) {
+            let stripped: Vec<String> = args
+                .iter()
+                .map(|word| strip_quoted_content(&word.raw))
+                .collect();
+            tails.push(tail_of(&mut stripped.iter().map(String::as_str)));
+        }
+        Some(Self {
+            basename: command_basename(&name.text).to_string(),
+            key: command_key(&name.text),
+            name: name.text.clone(),
+            args: args.iter().map(|word| word.text.clone()).collect(),
+            tails,
+        })
     }
 
-    fn execute(&self, _input: &HookInput) -> Decision {
-        Decision::Block {
-            message: self.message.clone(),
+    /// コマンド名として照合する綴り。
+    fn names(&self) -> impl Iterator<Item = &str> {
+        let mut names = vec![self.name.as_str(), &self.basename, &self.key];
+        names.dedup();
+        names.into_iter()
+    }
+
+    /// 引数が `wanted` で始まるか。`wanted` は、複数語のサブコマンド（`system prune`）でもよい。
+    fn starts_with_args(&self, wanted: &str) -> bool {
+        let words: Vec<&str> = wanted.split_whitespace().collect();
+        !words.is_empty()
+            && (self.args.first().is_some_and(|arg| arg == wanted)
+                || self
+                    .args
+                    .get(..words.len())
+                    .is_some_and(|args| args.iter().eq(words.iter())))
+    }
+}
+
+/// クォートされた中身と、エスケープした文字を除く。
+fn strip_quoted_content(s: &str) -> String {
+    let mut result = String::new();
+    let mut in_single_quote = false;
+    let mut in_double_quote = false;
+    let mut chars = s.chars();
+
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if !in_single_quote => {
+                chars.next();
+            }
+            '\'' if !in_double_quote => in_single_quote = !in_single_quote,
+            '"' if !in_single_quote => in_double_quote = !in_double_quote,
+            _ if in_single_quote || in_double_quote => {}
+            _ => result.push(c),
+        }
+    }
+
+    result
+}
+
+/// 利用者が定義した規則を、設定に書かれた順に調べるフィルター。
+///
+/// 規則ごとに別のフィルターにすると、同じコマンドを規則の数だけ照合用の形に直すことになる。
+pub struct CustomCommandFilters {
+    rules: Vec<CustomCommandFilter>,
+}
+
+impl CustomCommandFilters {
+    /// 設定の規則からフィルターを作る。
+    pub fn new(filters: &[CustomFilter]) -> Self {
+        let rules = filters
+            .iter()
+            .filter_map(|filter| match CustomCommandFilter::from_config(filter) {
+                Ok(rule) => Some(rule),
+                // 設定の検証で弾くので通常は起きない。設定はユーザー由来なので、エラー
+                // （パターンを含み得る）もログに残す。
+                Err(e) => {
+                    warn!(
+                        "⚠️ 無効なカスタムフィルターをスキップしました: command={:?}, error={}",
+                        filter.command, e
+                    );
+                    None
+                }
+            })
+            .collect();
+        Self { rules }
+    }
+
+    /// 拒否する理由を返す。拒否しないなら `None`。
+    fn block_message(&self, input: &HookInput) -> Option<&str> {
+        // コマンド実行前/承認前イベントのシェルツール（Bash / PowerShell）にのみ適用
+        if self.rules.is_empty() || !input.event.gates_command() || !input.is_shell_tool() {
+            return None;
+        }
+        let analysis = analyze_command(input.bash_command()?);
+        let commands: Vec<CommandForms> = analysis
+            .invocations
+            .iter()
+            .filter_map(CommandForms::new)
+            .collect();
+        self.rules
+            .iter()
+            .find(|rule| commands.iter().any(|command| rule.matches_forms(command)))
+            .map(|rule| rule.message.as_str())
+            .or_else(|| {
+                analysis
+                    .pathological
+                    .then_some(UNINSPECTABLE_COMMAND_MESSAGE)
+            })
+    }
+}
+
+impl Filter for CustomCommandFilters {
+    fn applies_to(&self, input: &HookInput) -> bool {
+        self.block_message(input).is_some()
+    }
+
+    fn execute(&self, input: &HookInput) -> Decision {
+        match self.block_message(input) {
+            Some(message) => Decision::Block {
+                message: message.to_string(),
+            },
+            None => Decision::allow(),
         }
     }
 
@@ -281,6 +305,23 @@ impl Filter for CustomCommandFilter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::{HookEvent, ToolInput};
+
+    impl CustomCommandFilter {
+        /// この規則だけで、コマンド文字列を判定する。
+        fn matches(&self, command: &str) -> bool {
+            analyze_command(command)
+                .invocations
+                .iter()
+                .filter_map(CommandForms::new)
+                .any(|forms| self.matches_forms(&forms))
+        }
+    }
+
+    /// 規則 1 件だけのフィルター。
+    fn single(rule: CustomCommandFilter) -> CustomCommandFilters {
+        CustomCommandFilters { rules: vec![rule] }
+    }
 
     #[test]
     fn test_pip_policy_keeps_uv_subcommand_allowed() {
@@ -571,30 +612,6 @@ mod tests {
         assert!(args_filter.matches("/usr/bin/npm install x"));
     }
 
-    #[test]
-    fn test_command_key_variant_returns_none_when_unchanged() {
-        // 既に正規化済みなら二重照合しない
-        assert_eq!(
-            CustomCommandFilter::command_key_variant("npm install x"),
-            None
-        );
-        assert_eq!(CustomCommandFilter::command_key_variant(""), None);
-        assert_eq!(CustomCommandFilter::command_key_variant("   "), None);
-    }
-
-    #[test]
-    fn test_command_key_variant_normalizes_head_only() {
-        // 先頭トークンだけを畳み、引数はそのまま残す（引数のパスを壊さない）
-        assert_eq!(
-            CustomCommandFilter::command_key_variant("/usr/bin/npm install /opt/pkg"),
-            Some("npm install /opt/pkg".to_string())
-        );
-        assert_eq!(
-            CustomCommandFilter::command_key_variant("/bin/rm"),
-            Some("rm".to_string())
-        );
-    }
-
     // === エッジケースのテスト ===
 
     #[test]
@@ -659,33 +676,33 @@ mod tests {
     #[test]
     fn test_strip_quoted_content_nested_quotes() {
         // ダブルクォート内のシングルクォート: 内部コンテンツが除去される
-        let result = CustomCommandFilter::strip_quoted_content(r#"echo "it's fine""#);
+        let result = strip_quoted_content(r#"echo "it's fine""#);
         assert_eq!(result, "echo ");
     }
 
     #[test]
     fn test_strip_quoted_content_escaped_chars() {
         // \" は実際の引用符ではなくエスケープ表現なので、hello は残る
-        let result = CustomCommandFilter::strip_quoted_content(r#"echo \"hello\""#);
+        let result = strip_quoted_content(r#"echo \"hello\""#);
         assert_eq!(result, "echo hello");
     }
 
     #[test]
     fn test_strip_quoted_content_empty_quotes() {
-        let result = CustomCommandFilter::strip_quoted_content("echo '' \"\"");
+        let result = strip_quoted_content("echo '' \"\"");
         assert_eq!(result, "echo  ");
     }
 
     #[test]
     fn test_strip_quoted_content_no_quotes() {
-        let result = CustomCommandFilter::strip_quoted_content("ls -la /tmp");
+        let result = strip_quoted_content("ls -la /tmp");
         assert_eq!(result, "ls -la /tmp");
     }
 
     #[test]
     fn test_strip_quoted_content_backslash_at_end() {
         // 文字列末尾のバックスラッシュにはエスケープ対象がない
-        let result = CustomCommandFilter::strip_quoted_content("echo \\");
+        let result = strip_quoted_content("echo \\");
         assert_eq!(result, "echo ");
     }
 
@@ -694,70 +711,70 @@ mod tests {
     #[test]
     fn test_strip_quoted_content_double_quotes() {
         // ダブルクォート内の内容が除去される
-        let result = CustomCommandFilter::strip_quoted_content(r#"echo "hello world""#);
+        let result = strip_quoted_content(r#"echo "hello world""#);
         assert_eq!(result, "echo ");
     }
 
     #[test]
     fn test_strip_quoted_content_single_quotes() {
         // シングルクォート内の内容が除去される
-        let result = CustomCommandFilter::strip_quoted_content("echo 'hello world'");
+        let result = strip_quoted_content("echo 'hello world'");
         assert_eq!(result, "echo ");
     }
 
     #[test]
     fn test_strip_quoted_content_mixed_quotes() {
         // ダブルクォートとシングルクォートが混在する場合、両方の内容が除去される
-        let result = CustomCommandFilter::strip_quoted_content(r#"echo "hello" 'world'"#);
+        let result = strip_quoted_content(r#"echo "hello" 'world'"#);
         assert_eq!(result, "echo  ");
     }
 
     #[test]
     fn test_strip_quoted_content_escaped_quote() {
         // エスケープされたダブルクォートはクォート開始とみなされない
-        let result = CustomCommandFilter::strip_quoted_content(r#"echo \"hello"#);
+        let result = strip_quoted_content(r#"echo \"hello"#);
         assert_eq!(result, "echo hello");
     }
 
     #[test]
     fn test_strip_quoted_content_unmatched_single_quote() {
         // 閉じられていないシングルクォート以降の内容はすべて消費される
-        let result = CustomCommandFilter::strip_quoted_content("echo 'hello");
+        let result = strip_quoted_content("echo 'hello");
         assert_eq!(result, "echo ");
     }
 
     #[test]
     fn test_strip_quoted_content_unmatched_double_quote() {
         // 閉じられていないダブルクォート以降の内容はすべて消費される
-        let result = CustomCommandFilter::strip_quoted_content(r#"echo "hello"#);
+        let result = strip_quoted_content(r#"echo "hello"#);
         assert_eq!(result, "echo ");
     }
 
     #[test]
     fn test_strip_quoted_content_empty_quotes_both() {
         // 空のダブルクォートとシングルクォートが除去される
-        let result = CustomCommandFilter::strip_quoted_content("echo \"\" ''");
+        let result = strip_quoted_content("echo \"\" ''");
         assert_eq!(result, "echo  ");
     }
 
     #[test]
     fn test_strip_quoted_content_nested_single_in_double() {
         // ダブルクォート内のシングルクォートはクォート開始とみなされない
-        let result = CustomCommandFilter::strip_quoted_content(r#"echo "it's ok""#);
+        let result = strip_quoted_content(r#"echo "it's ok""#);
         assert_eq!(result, "echo ");
     }
 
     #[test]
     fn test_strip_quoted_content_no_quotes_passthrough() {
         // クォートが存在しない場合、入力がそのまま返される
-        let result = CustomCommandFilter::strip_quoted_content("echo hello");
+        let result = strip_quoted_content("echo hello");
         assert_eq!(result, "echo hello");
     }
 
     #[test]
     fn test_strip_quoted_content_backslash_at_end_of_string() {
         // 文字列末尾のバックスラッシュはエスケープ対象なしでスキップされる
-        let result = CustomCommandFilter::strip_quoted_content("echo \\");
+        let result = strip_quoted_content("echo \\");
         assert_eq!(result, "echo ");
     }
 
@@ -765,13 +782,12 @@ mod tests {
 
     #[test]
     fn test_custom_filter_priority() {
-        let filter = CustomCommandFilter::new("test", "msg".to_string()).unwrap();
-        assert_eq!(filter.priority(), 50);
+        assert_eq!(CustomCommandFilters::new(&[]).priority(), 50);
     }
 
     #[test]
     fn test_custom_filter_does_not_apply_to_non_bash_tool() {
-        let filter = CustomCommandFilter::new("npm", "msg".to_string()).unwrap();
+        let filter = single(CustomCommandFilter::new("npm", "msg".to_string()).unwrap());
         let input = HookInput {
             event: HookEvent::BeforeCommand,
             tool_name: "Write".to_string(),
@@ -786,7 +802,7 @@ mod tests {
 
     #[test]
     fn test_custom_filter_does_not_apply_to_after_file_edit() {
-        let filter = CustomCommandFilter::new("npm", "msg".to_string()).unwrap();
+        let filter = single(CustomCommandFilter::new("npm", "msg".to_string()).unwrap());
         let input = HookInput {
             event: HookEvent::AfterFileEdit,
             tool_name: "Bash".to_string(),
@@ -802,7 +818,8 @@ mod tests {
 
     #[test]
     fn test_custom_filter_execute_returns_block_with_message() {
-        let filter = CustomCommandFilter::new("npm", "Use pnpm instead".to_string()).unwrap();
+        let filter =
+            single(CustomCommandFilter::new("npm", "Use pnpm instead".to_string()).unwrap());
         let input = HookInput {
             event: HookEvent::BeforeCommand,
             tool_name: "Bash".to_string(),
@@ -843,7 +860,7 @@ mod tests {
             r#"npm "i" lodash"#,
         ] {
             assert!(
-                filter.applies_to(&crate::domain::test_helpers::make_bash_input(command)),
+                filter.matches(command),
                 "クォートで回避できてはいけない: {command}"
             );
         }
@@ -856,7 +873,7 @@ mod tests {
 
         for command in [r#"yarn "add" left-pad"#, "yarn 'add' left-pad"] {
             assert!(
-                filter.applies_to(&crate::domain::test_helpers::make_bash_input(command)),
+                filter.matches(command),
                 "クォートで回避できてはいけない: {command}"
             );
         }
@@ -873,7 +890,7 @@ mod tests {
             "which npm",
         ] {
             assert!(
-                !filter.applies_to(&crate::domain::test_helpers::make_bash_input(command)),
+                !filter.matches(command),
                 "引数位置の語を誤検知してはいけない: {command}"
             );
         }
@@ -891,7 +908,7 @@ mod tests {
 
         for command in ["npm install lodash", "yarn add left-pad"] {
             assert!(
-                filter.applies_to(&crate::domain::test_helpers::make_bash_input(command)),
+                filter.matches(command),
                 "コマンド名先頭の一致は従来どおり: {command}"
             );
         }
@@ -900,7 +917,7 @@ mod tests {
             r#"git commit -m "fix yarn add""#,
         ] {
             assert!(
-                !filter.applies_to(&crate::domain::test_helpers::make_bash_input(command)),
+                !filter.matches(command),
                 "交替の右辺もコマンド名にアンカーされるべき: {command}"
             );
         }
@@ -917,21 +934,12 @@ mod tests {
         .unwrap();
 
         assert!(
-            filter.applies_to(&crate::domain::test_helpers::make_bash_input(
-                "npm install x"
-            )),
+            filter.matches("npm install x"),
             "左辺は完全一致でマッチする"
         );
+        assert!(filter.matches("yarn install"), "右辺も完全一致でマッチする");
         assert!(
-            filter.applies_to(&crate::domain::test_helpers::make_bash_input(
-                "yarn install"
-            )),
-            "右辺も完全一致でマッチする"
-        );
-        assert!(
-            !filter.applies_to(&crate::domain::test_helpers::make_bash_input(
-                "yarnpkg install"
-            )),
+            !filter.matches("yarnpkg install"),
             "右辺の末尾アンカーが失われてはいけない"
         );
     }

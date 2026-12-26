@@ -1,6 +1,6 @@
 //! claw-hooks: AIコーディングエージェント用フックシステム
 //!
-//! AIコーディングエージェント (Claude Code, Cursor, Windsurf, Antigravity, Codex, Grok) と
+//! AIコーディングエージェント (Claude Code, Cursor, Windsurf, Antigravity, Codex, Grok, Devin) と
 //! 連携し、危険なコマンドのフィルタリング、安全な代替手段の提案、
 //! 拡張子ベースのフック実行を行うCLIツール。
 

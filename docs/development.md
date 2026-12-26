@@ -32,3 +32,5 @@ Run `make` to list every target. Releases are published from GitHub Actions (**A
 <!-- standard:dev:end -->
 
 `make test` and `make lint` run in two configurations, with all features (the tree-sitter AST parser) and with `--no-default-features` (the string fallback parser), because the fallback build has a parser of its own.
+
+The reasons behind significant design choices are in the [decision log](adr/README.md).

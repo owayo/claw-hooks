@@ -16,7 +16,18 @@ pub enum HookEvent {
     /// - Cursor: `beforeShellExecution`
     /// - Windsurf: `pre_run_command`
     /// - Codex CLI: `PreToolUse`
+    /// - Grok CLI: `PreToolUse`
     BeforeCommand,
+
+    /// スキルやコマンドの読み込み中に走る差し込みコマンド（`` !`<command>` ``）の実行前
+    /// （危険コマンドブロッキングの対象）。
+    ///
+    /// Claude Code は差し込みコマンドに `PreToolUse` を発火しないため、別イベントで受ける。
+    /// できるのはブロックだけで、判定なしの補足（`additionalContext`）は届かない。
+    ///
+    /// 外部イベント名:
+    /// - Claude Code: `PreSkillShellCommand`
+    BeforeSkillCommand,
 
     /// Codex CLI の権限承認要求前（危険コマンドブロッキングの対象）。
     ///
@@ -63,6 +74,20 @@ pub enum HookEvent {
     /// - Claude Code: `SubagentStop`
     /// - Cursor: `subagentStop`
     SubagentStop,
+}
+
+impl HookEvent {
+    /// シェルコマンドの実行前ゲート（危険コマンドをブロックできるイベント）か。
+    ///
+    /// 危険コマンドの検査（組み込みフィルター / カスタムフィルター / command hooks）は、
+    /// どれもこの判定で対象のイベントを決める。イベントを足したときに一部のフィルターだけ
+    /// 対応が漏れると、そのイベントでは危険コマンドが素通りするため、ここに集約する。
+    pub fn gates_command(self) -> bool {
+        matches!(
+            self,
+            HookEvent::BeforeCommand | HookEvent::BeforeSkillCommand | HookEvent::PermissionRequest
+        )
+    }
 }
 
 /// AI エージェントから受信したフック入力。
@@ -164,8 +189,9 @@ pub struct AgentProfile {
     /// Stop フックの失敗を 1 回だけ再試行できるか。
     ///
     /// Stop の Block をエージェントへ返して作業を続けさせ、その後の停止を「継続中の停止」として
-    /// 知らせてくるエージェント（Claude Code / Codex CLI の `stop_hook_active`、Cursor の
-    /// `loop_count`）だけが true。継続中の停止を見分けられないエージェントで再試行を予定すると、
+    /// 知らせてくるエージェント（Claude Code / Codex CLI の `stop_hook_active`、Grok CLI の
+    /// `stopHookActive`、Cursor の `loop_count`）だけが true。
+    /// 継続中の停止を見分けられないエージェントで再試行を予定すると、
     /// 予定を消費する機会が無く、次のターンの停止を誤って再試行として扱ってしまう。
     pub stop_retry: bool,
 }
@@ -364,6 +390,8 @@ impl Decision {
     ///
     /// - BeforeCommand (PreToolUse): hookSpecificOutput のみ（トップレベル decision は deprecated）。
     ///   Allow は判定なし。補足があれば additionalContext だけを返す
+    /// - BeforeSkillCommand (PreSkillShellCommand): Block は PreToolUse と同じ形式。
+    ///   Allow は判定なしで、補足を渡す経路が無いため捨てる
     /// - PermissionRequest: Codex 専用のため各フォーマットアダプター側で処理する
     /// - AfterFileEdit (PostToolUse): Allow は hookSpecificOutput.additionalContext、Block はトップレベル decision/reason
     /// - Stop: format_claude_output 側で ClaudeStopOutput を使用するため、ここには来ない
@@ -414,12 +442,18 @@ impl Decision {
                 }
             }
             Decision::Block { message } => match event {
-                // PreToolUse: hookSpecificOutput のみ（トップレベル decision/reason は deprecated）
-                HookEvent::BeforeCommand => HookOutput {
+                // PreToolUse / PreSkillShellCommand: hookSpecificOutput のみ
+                // （トップレベル decision/reason は PreToolUse で deprecated）。
+                HookEvent::BeforeCommand | HookEvent::BeforeSkillCommand => HookOutput {
                     decision: None,
                     reason: None,
                     hook_specific_output: Some(HookSpecificOutput {
-                        hook_event_name: "PreToolUse".to_string(),
+                        hook_event_name: if event == HookEvent::BeforeCommand {
+                            "PreToolUse"
+                        } else {
+                            "PreSkillShellCommand"
+                        }
+                        .to_string(),
                         additional_context: None,
                         permission_decision: Some("deny".to_string()),
                         permission_decision_reason: Some(message),
@@ -649,6 +683,45 @@ mod tests {
             hook_output.permission_decision_reason,
             Some("Command blocked for safety".to_string())
         );
+    }
+
+    #[test]
+    fn test_decision_into_output_before_skill_command() {
+        // PreSkillShellCommand のブロックは PreToolUse と同じ形で、イベント名だけが違う
+        let block = Decision::Block {
+            message: "blocked".to_string(),
+        };
+        let output = block.into_output(HookEvent::BeforeSkillCommand);
+        assert!(output.decision.is_none());
+        let hook_output = output.hook_specific_output.unwrap();
+        assert_eq!(hook_output.hook_event_name, "PreSkillShellCommand");
+        assert_eq!(hook_output.permission_decision, Some("deny".to_string()));
+        assert_eq!(
+            hook_output.permission_decision_reason,
+            Some("blocked".to_string())
+        );
+
+        // 補足は届かないので出さない
+        let output = Decision::allow_with_context("ctx".to_string())
+            .into_output(HookEvent::BeforeSkillCommand);
+        assert!(output.decision.is_none());
+        assert!(output.hook_specific_output.is_none());
+    }
+
+    #[test]
+    fn test_gates_command_covers_only_pre_execution_events() {
+        for (event, expected) in [
+            (HookEvent::BeforeCommand, true),
+            (HookEvent::BeforeSkillCommand, true),
+            (HookEvent::PermissionRequest, true),
+            (HookEvent::AfterFileEdit, false),
+            (HookEvent::Stop, false),
+            (HookEvent::Passthrough, false),
+            (HookEvent::SubagentStart, false),
+            (HookEvent::SubagentStop, false),
+        ] {
+            assert_eq!(event.gates_command(), expected, "{event:?}");
+        }
     }
 
     #[test]

@@ -31,7 +31,8 @@ debug = false
 # hook_timeout = 60
 
 # 出力最大長（文字数）（デフォルト: 1000、0 = 無制限）
-# AIエージェントのコンテキストウィンドウ溢れを防止
+# AIエージェントのコンテキストウィンドウ溢れを防止。
+# 同時に報告するコマンドはこの上限を分け合うので、1 つの長い出力がほかを隠しません。
 # output_max_length = 1000
 
 # カスタムコマンドフィルター（正規表現対応）
@@ -110,7 +111,7 @@ message = "ユーザーに直接実行を依頼してください"
 # 条件付きStopフック（Stop時にプロジェクト全体のlintを実行）
 # プロジェクト構成ファイルの存在とツールの利用可能性を検出し、lint/typecheckを実行。
 # 失敗時は、Stop時フィードバックに対応したエージェントでは結果をAIへ返し、
-# エージェントが問題を修正します（Windsurf と Grok CLI はベストエフォート）。
+# エージェントが問題を修正します（Windsurf はベストエフォート）。
 # conditionフィールド（AND条件）: file_exists, file_not_exists, command_exists, command_not_exists
 [[stop_hooks]]
 commands = ["cargo clippy --all-targets --all-features -- -D warnings", "cargo fmt --check"]
@@ -233,7 +234,7 @@ condition = { file_exists = "tsconfig.json" }
 
 **タイムアウトの扱い:** `hook_timeout` は最大 `86400` 秒まで指定できます。報告対象のStopフック（`report = true`）では、`hook_timeout` を超えたコマンドを claw-hooks がプロセスツリーごと強制終了（SIGKILL）し、タイムアウトをブロック理由として返します。直接の子プロセスが終了してもバックグラウンド孫プロセスが stdout/stderr パイプを保持している場合は、短い排出猶予の後に残ったプロセスグループを強制終了します。直接の子が成功していれば、取得した出力と成功状態を返すため、`sh -c 'sleep 60 &'` が誤ったブロックを起こすことはありません。直接の子が失敗し、パイプの排出も終わらない場合は、排出待ちのタイムアウトとして報告します。通常のコマンド失敗（終了コード `124` を自ら返す場合を含む）も引き続きブロック対象です。`report = false` のStopフックは stdin/stdout/stderr を null にしてデタッチ起動されるため、claw-hooks は完了待ちも `hook_timeout` の強制も行いません。必要ならコマンド自体を timeout ツールで包んでください。
 
-ただし Windsurf と Grok CLI は例外です。Windsurf の `post_cascade_response` は非同期の事後フックであり、Grok も `PreToolUse` 以外はすべて stdout が無視される事後フックです。どちらも Stopフック自体は実行されますが、失敗はベストエフォート扱いとなり、AI エージェントへのブロックとしては返されません。
+ただし Windsurf は例外です。`post_cascade_response` は非同期の事後フックなので、Stopフック自体は実行されますが、失敗はベストエフォート扱いとなり、AI エージェントへのブロックとしては返されません。
 
 **Stopフックのフィールド:**
 
@@ -301,7 +302,7 @@ commands = ["git-sc --all --yes --quiet"]
 
 > **挙動の変更（v26.9.104 より後）。** `report = true` のフックが失敗すると、後続のステージを実行しなくなりました。以前は失敗しても全ステージを実行していたため、ステージ 5 の `git-sc` が、ステージ 1 の検査で落ちた変更を、エージェントが失敗を知る前にコミットし push まで済ませることがありました。以前の動作に戻したいフックには `gate = false` を書いてください。
 
-**レポート動作:** `report = true`（または`condition`によるデフォルト`true`）の場合、コマンド失敗はAIエージェントにブロック理由として返されます。ブロック理由の先頭には、失敗したステージと実行しなかったステージの要約が付きます。`report = false`（または`condition`なしによるデフォルト`false`）の場合、コマンドは fire-and-forget 方式で起動され、Hook応答をブロックしません。デタッチコマンドは stdin/stdout/stderr が null になるため、spawn 失敗はログに残りますが、コマンド出力と終了ステータスは収集されません。Windsurf と Grok CLI の Stop フックは常にベストエフォートです（Windsurf は基盤側が非同期、Grok は stdout が無視されるため）。
+**レポート動作:** `report = true`（または`condition`によるデフォルト`true`）の場合、コマンド失敗はAIエージェントにブロック理由として返されます。ブロック理由の先頭には、失敗したステージと実行しなかったステージの要約が付きます。`report = false`（または`condition`なしによるデフォルト`false`）の場合、コマンドは fire-and-forget 方式で起動され、Hook応答をブロックしません。デタッチコマンドは stdin/stdout/stderr が null になるため、spawn 失敗はログに残りますが、コマンド出力と終了ステータスは収集されません。Windsurf の Stop フックは、基盤側が非同期のため常にベストエフォートです。
 
 **セッションスコープ（エージェントセッションの抑止）:** claw-hooks は委譲エージェントのセッションとメインセッションを自動で判別します。デフォルト（`session_scope = "primary"`）では、Stop フックは**メインセッションの停止時のみ**実行されます。claw-hooks が委譲セッションと判別した停止（後述）では、通知スパムや重複 lint は起きず、`git` の自動コミットがリーダーの作業途中の変更までコミットすることもありません。常に実行したいフックには `session_scope = "all"` を、エージェントセッション専用のフック（teammate ごとのクリーンアップ等）には `"delegated"` を指定します。
 
@@ -310,7 +311,9 @@ Claude Code の Stop は、次のどちらかに当たれば委譲セッショ�
 - ペイロードに、空白でない `agent_id` と `agent_type` の両方がある（公式仕様では `agent_id` は「サブエージェント呼び出しの内側で発火したときだけ入る」と定義されています）。`--agent` で起動したメインセッションにも `agent_type` は入り得ますが、サブエージェント固有の `agent_id` は無いためメイン扱いを維持します。
 - フックの祖先に、split-pane モード（tmux または iTerm2）の teammate（agent team のメンバー）がいる。この teammate は別プロセスの `claude` で、ターンの終わりに `agent_id` の無い通常の `Stop` を出すため、ペイロードだけではメインセッションと見分けられません。そこで claw-hooks は祖先プロセスのコマンドライン（同じユーザーのプロセスを 32 個まで。macOS と Linux）を読み、Claude Code が teammate を起動するときに渡す `--agent-id`・`--agent-name`・`--team-name` の 3 つが 1 つのコマンドラインにそろっているかを調べます。teammate の中で起動したもの（入れ子の `claude -p` など）も委譲セッションになります。
 
-どちらにも当たらないときと、祖先プロセスを読めなかったときは、メインセッションとして扱います。セッション種別のシグナルを持たないエージェント（Cursor / Windsurf / Codex CLI / Antigravity / Grok CLI）は常にメインセッションです。
+どちらにも当たらないときと、祖先プロセスを読めなかったときは、メインセッションとして扱います。
+
+Grok CLI の Stop は、ペイロードに `subagentType` があれば委譲セッションとして扱います。Grok がこのフィールドを付けるのは、サブエージェントの中で発火したときだけです。セッション種別のシグナルを持たないエージェント（Cursor / Windsurf / Codex CLI / Antigravity / Devin）は常にメインセッションです。
 
 メインセッションの中から別の AI CLI を起動したとき（`codex exec` や `claude -p` など）も、起動された CLI の停止はメインセッションとして扱います。`claude -p` が委譲セッションになるのは、split-pane の teammate の中で起動したときだけです。そのため、起動された CLI でもメインセッション向けの Stop フックがすべて動きます。同じ作業ツリーで起動していれば、自動コミットのフックは、起動した側の作業途中の変更までコミットします。これを止めるには、起動する側で `CLAW_HOOKS_STOP_ACTIVE=1` を付けます（[Stopフックの環境変数](#stopフックの環境変数) を参照）。
 
@@ -390,11 +393,11 @@ Stop hook failed: noslop
 - 3 行目は、再試行を予定したときだけ出ます。
 - フックは各コマンドの先頭の語、つまりプログラム名で示します。`git-sc --all --yes --quiet` なら `git-sc` です。1 つのステージに並べる名前は 8 個までで、それを超えた分は `and N more` とまとめます。
 
-ブロック理由全体は `output_max_length`（デフォルト 1000 文字）で切り詰め、先頭を残します。lint の長い出力が途中で切れても、要約は残ります。
+ブロック理由全体は `output_max_length`（デフォルト 1000 文字）に収めます。先頭に要約を置き、残りの文字数は失敗したフックの出力で分け合います。短い出力は全文を残し、長い出力は残った文字数を等分するので、1 つの長い lint 出力がほかの出力を隠すことはありません。分け合えないほどフックの数が多いときは先頭から入るだけ残し、末尾に `... (and N more outputs omitted)` を付けます。
 
 ### 次の停止での 1 回だけの再試行
 
-ブロックを受けたエージェントは失敗を直し、もう一度停止します。この 2 回目の停止は *継続中の停止* で、Claude Code と Codex CLI では `stop_hook_active: true`、Cursor では `loop_count` が 1 になります。claw-hooks は継続中の停止では通常 Stop フックを実行しません。実行して再びブロックを返すと、エージェントがいつまでも止まれなくなるおそれがあるためです。ただ、それだけだと、実行しなかったステージ（たとえばコミット）は、エージェントがすべて直した後でも、次のターンが終わるときの停止まで待たされます。
+ブロックを受けたエージェントは失敗を直し、もう一度停止します。この 2 回目の停止は *継続中の停止* で、Claude Code と Codex CLI では `stop_hook_active: true`、Grok CLI では `stopHookActive: true`、Cursor では `loop_count` が 1 になります。claw-hooks は継続中の停止では通常 Stop フックを実行しません。実行して再びブロックを返すと、エージェントがいつまでも止まれなくなるおそれがあるためです。ただ、それだけだと、実行しなかったステージ（たとえばコミット）は、エージェントがすべて直した後でも、次のターンが終わるときの停止まで待たされます。
 
 そこで、ゲートのフックの失敗で後続のステージのフックを実行しなかったときは、その継続中の停止に 1 回だけ再試行を予定します。
 
@@ -406,8 +409,8 @@ Stop hook failed: noslop
 
 再試行を予定するのは、次の条件をすべて満たす場合だけです。満たさない場合はブロック理由に 3 行目が付かず、実行しなかったステージは次のターンの停止まで待ちます。
 
-- エージェントが Claude Code、Codex CLI、Cursor のいずれかであること。ほかのエージェントは、停止が継続中のものかどうかを claw-hooks に知らせてきません（後述）。
-- エージェントがセッション ID を送ってきたこと。Claude Code と Codex CLI では `session_id`、Cursor では `conversation_id` です。
+- エージェントが Claude Code、Codex CLI、Grok CLI、Cursor のいずれかであること。ほかのエージェントについては [再試行の無いエージェント](#再試行の無いエージェント) を参照してください。
+- エージェントがセッション ID を送ってきたこと。Claude Code と Codex CLI では `session_id`、Grok CLI では `sessionId`、Cursor では `conversation_id` です。
 - 委譲エージェントではなく、メインセッションの停止であること（前述の `session_scope` を参照）。
 - 再試行の記録を claw-hooks の状態ディレクトリに書き込めたこと。状態ディレクトリは、macOS では `~/Library/Caches/claw-hooks`、Linux では `~/.cache/claw-hooks`、Windows では `%LOCALAPPDATA%\claw-hooks` です（[状態ファイル](cli-reference.ja.md#状態ファイル) を参照）。
 
@@ -422,19 +425,18 @@ claw-hooks: the stop hook configuration changed after the failed stop, so the sc
 
 | エージェント | 通知の表示 |
 |---|---|
-| Claude Code、Codex CLI | `{"systemMessage":"…"}` として、ユーザー向けの警告で表示されます。判定を持たず会話も続けないので、エージェントはそのまま停止します |
+| Claude Code、Codex CLI、Grok CLI | `{"systemMessage":"…"}` として、ユーザー向けの警告で表示されます。判定を持たず会話も続けないので、エージェントはそのまま停止します |
 | Cursor | 表示されません。Cursor の stop の出力には `followup_message` しか無く、これに載せるとエージェントへの新しいメッセージとして送られてしまうためです。通知はデバッグログに残します |
 
 macOS で `nano_buddy = true` にしている場合は、NanoBuddy も結果を吹き出しで表示します。
 
-### Windsurf、Grok CLI、Antigravity CLI
+### 再試行の無いエージェント
 
-ゲートはどのエージェントでも同じように働き、ゲートのフックが失敗すると後続のステージを実行しません。ただ、この 3 つのエージェントは停止が継続中のものかどうかを知らせてこないため、再試行は予定しません。
+ゲートはどのエージェントでも同じように働き、ゲートのフックが失敗すると後続のステージを実行しません。ただし、次の 3 つのエージェントでは再試行を予定しません。
 
-- **Windsurf と Grok CLI** は Stop フックを事後フックとして実行するため、失敗はエージェントに返りません。実行しなかったステージは、検査が通る次の停止で動きます。それまでのあいだ、どのステージを実行しなかったかはデバッグログに残ります。
+- **Windsurf** は Stop フックを事後フックとして実行するため、失敗はエージェントに返りません。実行しなかったステージは、検査が通る次の停止で動きます。それまでのあいだ、どのステージを実行しなかったかはデバッグログに残ります。
 - **Antigravity CLI** は失敗を `"decision":"continue"` で返し、その次の停止は新しい初回の停止として届くので、全ステージをもう一度実行します。Antigravity ではループと新しい停止を claw-hooks が見分けられないため、`report = true` のフックには自前の終了条件を持たせてください（[エージェント統合](integrations.ja.md#antigravity-cli) を参照）。
-
-Devin では `stop_hook_active` が true の停止をスキップします。通知だけを返す Stop 出力が未確認のため再試行は予定せず、未実行のステージは次の通常の停止まで待ちます。
+- **Devin** は継続中の停止を `stop_hook_active` で知らせ、claw-hooks はその停止をスキップします。通知だけを返す Stop 出力が未確認のため再試行は予定せず、未実行のステージは次の通常の停止まで待ちます。
 
 ## Stopフックの環境変数
 
@@ -554,11 +556,11 @@ on_error = "allow"
 - 各コマンドテンプレートには `{file}` プレースホルダーを 1 つだけ含めます。`{file}` を実行ファイルの位置には置けません。
 - エントリは、コマンドの文字列か、条件を満たすときだけコマンドを実行するテーブル `{ command = "…", condition = { … } }` のどちらかです（[条件付きのエントリ](#条件付きのエントリ) を参照）。テーブルにほかのフィールドは書けません。
 - 起動できなかったコマンドは、プログラム名と原因を付けて返します。見つからないプログラムの通知はセッションにつき 1 回です（[コマンドを起動できないとき](#コマンドを起動できないとき) を参照）。
-- 保存後・編集後イベントのみ: Claude `PostToolUse` (`Write`/`Edit`/`MultiEdit`/`NotebookEdit`)、Cursor `afterFileEdit`、Windsurf `post_write_code`、Codex `PostToolUse` + `apply_patch`、Grok `PostToolUse`（`toolInput` にファイルパスを含むもの）、Antigravity `PostToolUse`（hook エントリに `--event PostToolUse` を指定した場合。編集対象は `toolCall.args.TargetFile` から取得）。Antigravity の事後フック出力は `{}` 固定のため診断を返せません。lint の本文が必要な場合は Stop hooks を使ってください。
+- 保存後・編集後イベントのみ: Claude `PostToolUse` (`Write`/`Edit`/`MultiEdit`/`NotebookEdit`)、Cursor `afterFileEdit`、Windsurf `post_write_code`、Codex `PostToolUse` + `apply_patch`、Grok `PostToolUse`（`search_replace`・`write`・`apply_patch` などの編集ツール）、Devin `PostToolUse`（`write` / `edit` / `notebook_edit` / `apply_patch`）、Antigravity `PostToolUse`（hook エントリに `--event PostToolUse` を指定した場合。編集対象は `toolCall.args.TargetFile` から取得）。Antigravity の事後フック出力は `{}` 固定のため診断を返せません。lint の本文が必要な場合は Stop hooks を使ってください。
 - Codex の `PostToolUse` + `Bash` はパススルー。`apply_patch` は変更ファイルパスを抽出して拡張子フックに渡します（削除のみの patch はスキップ）。
-- Grok の `PostToolUse` は `toolInput` に `file_path` / `filePath` があればフックを実行するため、フォーマッターによるファイル書き換えは通常どおり行われます。ただし Grok は事後フックの stdout を無視するので、lint の本文自体はエージェントに返りません。
+- Grok では、ファイルパスの有無ではなくツール名で編集を見分けます。Grok の読み取りツールもパスを送るため、パスで判断すると、エージェントが読んだだけのファイルをフォーマッターが書き換えてしまうからです（[Grok CLI](cli-reference.ja.md#grok-cli---format-grok) を参照）。
 - パスに `../` を含むもの、`-` で始まるもの、`` ` ``・`$`・`|`・`&`・`;`・`<`・`>`・`%`・`!`・`^`・`"`・タブ・改行・NUL のいずれかを含むものは拒否します。拒否したファイルではコマンドを 1 つも起動せず、エージェントにはそのファイルについて `[ERROR] <理由>` を 1 件だけ返します（コマンドの数だけ並べません）。必須フィールドを欠くペイロードはフェイルクローズドで拒否。
-- `hook_timeout` はコマンドごとに適用し、エージェントへ返す出力は `output_max_length` で切り詰めます。
+- `hook_timeout` はコマンドごとに適用します。1 回の編集で動いたコマンドの出力は `output_max_length` を分け合います。短い出力は全文を残し、長い出力は残った文字数を等分するので、出力の多いリンターが後ろのリンターの指摘を隠すことはありません。分け合えないほどコマンドの数が多いときは先頭から入るだけ残し、残りを `... (and N more outputs omitted)` とまとめます。
 - 成功時の no-op 定型通知はエージェントへ返しません。ファイル書き換え、警告、失敗を示す出力は保持し、コマンドラベルには展開済みファイルパスや引数要約ではなく設定上のプログラム名だけを表示します。
 - 拡張子フックは `"*"` も含めてグローバル設定からだけ読みます。プロジェクトの `.claw-hooks.toml` に書いた `extension_hooks` は警告を出して無視します（[プロジェクトごとの設定](#プロジェクトごとの設定) を参照）。
 
@@ -603,7 +605,8 @@ on_error = "allow"
 | Codex CLI | `session_id` | `additionalContext` |
 | Windsurf | `post_write_code` の `trajectory_id` | exit 2 + stderr |
 | Cursor | `conversation_id` | 届かない（`afterFileEdit` に出力スキーマが無い） |
-| Grok CLI | `sessionId` | 届かない（事後フックの stdout は無視される） |
+| Grok CLI | `sessionId` | `additionalContext` |
+| Devin | `session_id` | `additionalContext` |
 | Antigravity CLI | `conversationId`（ある場合） | 届かない（出力は `{}` 固定） |
 
 セッション ID が無いときや、状態ディレクトリを使えないときは、末尾の一文を付けずに編集のたびに返します（1 回の編集の中では 1 回です）。

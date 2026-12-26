@@ -1,8 +1,8 @@
 //! ビルトインコマンドフィルターの共通実装。
 
-use super::Filter;
-use crate::domain::parser::{ShellParser, command_key};
-use crate::domain::{Decision, HookEvent, HookInput};
+use super::{Filter, UNINSPECTABLE_COMMAND_MESSAGE};
+use crate::domain::parser::{analyze_command, command_key};
+use crate::domain::{Decision, HookInput};
 
 /// ビルトインコマンド（rm, kill, dd）をブロックする共通フィルター。
 pub struct BuiltinCommandFilter {
@@ -29,46 +29,43 @@ impl BuiltinCommandFilter {
         }
     }
 
-    /// コマンド文字列にブロック対象のコマンドが含まれるか判定する。
+    /// 拒否する理由を返す。拒否しないなら `None`。
     ///
-    /// 検出はパーサーの `extract_commands` に一本化する。パーサーは xargs
-    /// （`xargs -I` / `xargs sh -c` 等）を含む実行委譲を展開して内側コマンドを
-    /// 抽出済みのため、xargs 経由の kill もこの主経路で検出される。
-    fn contains_blocked_command(&self, command: &str) -> bool {
-        let mut parser = ShellParser::new();
-        let extracted = parser.extract_commands(command);
-
-        extracted.iter().any(|cmd| {
-            let key = command_key(cmd);
-            self.commands.iter().any(|blocked| *blocked == key)
-        })
+    /// 解析はパーサーに一本化する。ラッパー（`sudo` など）・`xargs`・`sh -c` などの内側の
+    /// 呼び出しも、パーサーが取り出したものを調べるだけで見つかる。
+    fn block_message(&self, input: &HookInput) -> Option<&str> {
+        if !self.enabled || !input.event.gates_command() || !input.is_shell_tool() {
+            return None;
+        }
+        let analysis = analyze_command(input.bash_command()?);
+        let is_blocked = analysis.invocations.iter().any(|invocation| {
+            // 実行時まで決まらない名前（`$CMD`）も、書かれたままの綴りで照合する。
+            invocation
+                .words
+                .first()
+                .is_some_and(|name| self.commands.contains(&command_key(&name.text).as_str()))
+        });
+        if is_blocked {
+            Some(&self.message)
+        } else {
+            analysis
+                .pathological
+                .then_some(UNINSPECTABLE_COMMAND_MESSAGE)
+        }
     }
 }
 
 impl Filter for BuiltinCommandFilter {
     fn applies_to(&self, input: &HookInput) -> bool {
-        if !self.enabled {
-            return false;
-        }
-
-        if !matches!(
-            input.event,
-            HookEvent::BeforeCommand | HookEvent::PermissionRequest
-        ) || !input.is_shell_tool()
-        {
-            return false;
-        }
-
-        if let Some(command) = input.bash_command() {
-            return self.contains_blocked_command(command);
-        }
-
-        false
+        self.block_message(input).is_some()
     }
 
-    fn execute(&self, _input: &HookInput) -> Decision {
-        Decision::Block {
-            message: self.message.clone(),
+    fn execute(&self, input: &HookInput) -> Decision {
+        match self.block_message(input) {
+            Some(message) => Decision::Block {
+                message: message.to_string(),
+            },
+            None => Decision::allow(),
         }
     }
 
@@ -81,7 +78,7 @@ impl Filter for BuiltinCommandFilter {
 mod tests {
     use super::*;
     use crate::domain::test_helpers::make_bash_input;
-    use crate::domain::{FileOperationInput, ToolInput};
+    use crate::domain::{FileOperationInput, HookEvent, ToolInput};
 
     fn make_test_filter(enabled: bool) -> BuiltinCommandFilter {
         BuiltinCommandFilter::new(

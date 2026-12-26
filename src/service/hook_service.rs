@@ -426,9 +426,9 @@ impl HookService {
         );
 
         match input.event {
-            HookEvent::BeforeCommand | HookEvent::PermissionRequest => {
-                self.handle_before_command(input)
-            }
+            HookEvent::BeforeCommand
+            | HookEvent::BeforeSkillCommand
+            | HookEvent::PermissionRequest => self.handle_before_command(input),
             HookEvent::AfterFileEdit => self.handle_after_file_edit(input),
             HookEvent::Stop => self.handle_stop(input),
             HookEvent::Passthrough => self.handle_passthrough(input),
@@ -436,7 +436,7 @@ impl HookService {
         }
     }
 
-    /// BeforeCommand/PermissionRequest イベントの処理（ツール使用前/承認前）。
+    /// シェルコマンドの実行前ゲートの処理（`HookEvent::gates_command` のイベント）。
     fn handle_before_command(&self, input: &HookInput) -> Decision {
         debug!("Handling BeforeCommand for tool: {}", input.tool_name);
 

@@ -32,3 +32,5 @@ make ci      # CI と同じ検査 (書き換えない)
 <!-- standard:dev:end -->
 
 `make test` と `make lint` は、全 feature（tree-sitter の AST パーサー）と `--no-default-features`（文字列のフォールバックパーサー）の 2 構成で回します。フォールバックのビルドは別のパーサーを使うためです。
+
+重要な設計判断とその理由は、[設計判断の一覧（英語）](adr/README.md)にあります。

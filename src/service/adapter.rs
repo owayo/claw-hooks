@@ -10,7 +10,7 @@
 
 use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::cli::Format;
 use crate::domain::{
@@ -21,6 +21,8 @@ use crate::service::teammate_probe::{TeamEvidence, TeammateProbe};
 
 #[path = "devin.rs"]
 mod devin;
+#[path = "grok.rs"]
+mod grok;
 
 /// 壊れた JSON からイベント名を走査する際に読む先頭バイト数。
 ///
@@ -163,6 +165,59 @@ fn reported_session_id(value: Option<&serde_json::Value>) -> Option<String> {
         .map(str::to_string)
 }
 
+/// イベント名を綴りの違い（`PreToolUse` / `preToolUse` / `pre_tool_use`）によらず比べる形にする。
+fn event_name_key(name: &str) -> String {
+    name.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// Antigravity のイベント名を公式の綴りにそろえる。知らない名前では `None`。
+///
+/// Antigravity の入力にはイベント名が無く、利用者が `--event` に書く。綴りの違い
+/// （Cursor の `preToolUse` 等）を未対応のイベントとして素通しすると、危険コマンドの検査が
+/// 警告なしに外れる。
+fn canonical_agy_event(name: &str) -> Option<&'static str> {
+    match event_name_key(name).as_str() {
+        "pretooluse" => Some("PreToolUse"),
+        "posttooluse" => Some("PostToolUse"),
+        "preinvocation" => Some("PreInvocation"),
+        "postinvocation" => Some("PostInvocation"),
+        "stop" => Some("Stop"),
+        _ => None,
+    }
+}
+
+/// Claude Code と、Claude 互換の Grok CLI のイベント名を内部イベントへ対応づける。
+///
+/// Grok は同じイベントを `pre_tool_use` と `PreToolUse` の両方の綴りで送るため、
+/// 英数字だけを小文字にして比べる。claw-hooks が扱わないイベントは `Passthrough` になる。
+///
+/// 入力のパースと、壊れた入力を拒否するかの判定（`blocks_would_loop_or_be_ignored`）の
+/// 両方がこの表を使う。別々に持って片方だけが古くなると、実行前ゲートのはずのイベントが
+/// 素通りする（Grok がイベント名の綴りを変えたときに実際に起きた）。
+fn claude_compatible_event(name: &str) -> HookEvent {
+    match event_name_key(name).as_str() {
+        "pretooluse" => HookEvent::BeforeCommand,
+        "preskillshellcommand" => HookEvent::BeforeSkillCommand,
+        "posttooluse" => HookEvent::AfterFileEdit,
+        "stop" => HookEvent::Stop,
+        "subagentstart" => HookEvent::SubagentStart,
+        // `SubagentEnd` は Grok が受理する `SubagentStop` の別名
+        "subagentstop" | "subagentend" => HookEvent::SubagentStop,
+        _ => HookEvent::Passthrough,
+    }
+}
+
+/// Claude Code / Grok CLI の入力からイベント名を取り出す（`hookEventName` は Grok だけが送る）。
+fn claude_compatible_event_name(raw: &serde_json::Value) -> Option<&str> {
+    ["hookEventName", "hook_event_name", "event"]
+        .iter()
+        .filter_map(|key| raw.get(*key)?.as_str())
+        .find(|name| !name.trim().is_empty())
+}
+
 /// フォーマット固有のI/Oと内部型を変換するアダプター。
 pub struct FormatAdapter {
     format: Format,
@@ -219,14 +274,15 @@ impl FormatAdapter {
     /// エージェントへ届くか」で、`format_output` の実際の挙動と一致していなければならない
     /// （食い違うと command hooks の判定器に「補足が届く」と誤って伝えてしまう。
     /// テストで全形式を突き合わせて固定している）。
-    /// - Claude Code / Codex: PreToolUse の `hookSpecificOutput.additionalContext` で届く
-    /// - Cursor / Windsurf / Antigravity / Grok: 実行前フックに判定なしの補足経路が無く、捨てる
+    /// - Claude Code / Codex / Grok: PreToolUse の `hookSpecificOutput.additionalContext` で届く
+    /// - Cursor / Windsurf / Antigravity: 実行前フックに判定なしの補足経路が無く、捨てる
     ///
     /// `stop_retry` は「Stop の Block で作業を続けさせ、その後の停止を継続中の停止として
     /// 知らせてくるか」で、Stop フックの再試行を予定してよいエージェントかを表す。
     /// - Claude Code / Codex: `stop_hook_active` で知らせる
+    /// - Grok: `stopHookActive` で知らせる
     /// - Cursor: `loop_count` で知らせる
-    /// - Windsurf / Grok: Stop の Block がエージェントへ届かない（事後フック）
+    /// - Windsurf: Stop の Block がエージェントへ届かない（事後フック）
     /// - Antigravity: Stop の入力に継続中を示すフィールドが無い
     pub fn agent_profile(&self) -> AgentProfile {
         let (id, pre_command_context, stop_retry) = match self.format {
@@ -235,7 +291,7 @@ impl FormatAdapter {
             Format::Cursor => ("cursor", false, true),
             Format::Windsurf => ("windsurf", false, false),
             Format::Agy => ("antigravity", false, false),
-            Format::Grok => ("grok", false, false),
+            Format::Grok => ("grok", true, true),
             // 実行前の判定なしコンテキストと Stop の通知専用出力は仕様未確認。
             Format::Devin => ("devin", false, false),
         };
@@ -308,10 +364,10 @@ impl FormatAdapter {
                 // 非0終了コードだとフック失敗として扱われ、判定が無視される。
                 0
             }
-            Format::Grok if event != HookEvent::BeforeCommand => {
-                // Grok CLI で唯一ブロックできるのは PreToolUse。PostToolUse / Stop /
-                // Subagent 系は「stdout は無視され、成功なら exit 0」の事後フックなので、
-                // 内部判定が Block でも 0 を返して余計なフック失敗記録を残さない。
+            Format::Grok if !event.gates_command() => {
+                // Grok CLI の PostToolUse / Stop は、Claude Code と同じく stdout の JSON で
+                // 判定や補足を伝える。0 以外で終わると、PostToolUse では補足
+                // （additionalContext）が捨てられ、どのイベントでも失敗として記録される。
                 0
             }
             Format::Grok => {
@@ -412,8 +468,8 @@ impl FormatAdapter {
             }
             Format::Agy => {
                 // Antigravity CLI: イベントを特定できない汎用エラーでは PreToolUse 仕様の
-                // {"decision":"deny","reason":...} を返す。Stop は deny で停止を阻止できないため、
-                // 入力を参照できる経路では format_error_for_input が continue を返す。
+                // {"decision":"deny","reason":...} を返す。Stop では deny に意味が無いため、
+                // 入力を参照できる経路では format_error_for_input が停止を許す "stop" を返す。
                 serde_json::json!({
                     "decision": "deny",
                     "reason": error_message
@@ -432,7 +488,7 @@ impl FormatAdapter {
                 // Grok CLI: PreToolUse の拒否は {"decision":"deny","reason":...}。
                 // error_exit_code() が 2（= 拒否）を返すため、stdout JSON と終了コードの
                 // 両方で拒否を表明してフェイルクローズドを維持する。
-                // PreToolUse 以外は事後フックでブロック不可なので、この deny は無害に無視される。
+                // PreToolUse 以外だと分かる入力では、format_error_for_input が `{}` を返す。
                 serde_json::json!({
                     "decision": "deny",
                     "reason": error_message
@@ -446,7 +502,7 @@ impl FormatAdapter {
     ///
     /// Stop 系イベントでは、多くのエージェントで「ブロック」が拒否ではなく
     /// **継続指示** を意味する:
-    /// - Claude / Codex: `decision:"block"` は停止を阻止し、`reason` を継続プロンプトにする
+    /// - Claude / Codex / Grok: `decision:"block"` は停止を阻止し、`reason` を継続プロンプトにする
     /// - Antigravity: `decision:"continue"` で再投入する
     /// - Cursor: `followup_message` は次のユーザーメッセージとして自動送信される
     ///
@@ -480,12 +536,10 @@ impl FormatAdapter {
                 Some("PreToolUse" | "PermissionRequest") | None => false,
                 Some(_) => true,
             },
-            Format::Claude => match Self::raw_hook_event_name(input).as_deref() {
-                // 実行前ゲートは PreToolUse だけ。
-                Some("PreToolUse") => false,
-                Some(_) => true,
-                None => false,
-            },
+            // 実行前ゲートは PreToolUse と、Claude Code の PreSkillShellCommand。
+            Format::Claude | Format::Grok => {
+                Self::claude_compatible_event_from_input(input).is_some_and(|e| !e.gates_command())
+            }
             Format::Codex => match Self::raw_hook_event_name(input).as_deref() {
                 // PreToolUse と PermissionRequest はどちらも実行前の許可判断。
                 // `BeforeTool` は `parse_codex_input` が PreToolUse と同じ
@@ -507,11 +561,7 @@ impl FormatAdapter {
             },
             Format::Agy => {
                 // `--event` 指定があればそれを優先し、無ければ形状から推定する。
-                let event = self
-                    .event_override
-                    .clone()
-                    .or_else(|| Self::agy_hook_event_name_from_input(input));
-                match event.as_deref() {
+                match self.agy_event_from_input(input).as_deref() {
                     Some("PreToolUse") => false,
                     Some(_) => true,
                     // 形状推定が PreToolUse に倒れる設計なので、判別不能も同様に扱う。
@@ -525,13 +575,6 @@ impl FormatAdapter {
                 match Self::windsurf_action_name_from_input(input).as_deref() {
                     Some("pre_run_command") => false,
                     Some(_) => true,
-                    None => false,
-                }
-            }
-            Format::Grok => {
-                // Grok でブロックできるのは PreToolUse だけ。
-                match Self::grok_hook_event_name_from_input(input) {
-                    Some(event) => event != "PreToolUse",
                     None => false,
                 }
             }
@@ -551,11 +594,7 @@ impl FormatAdapter {
                 // Antigravity は Stop の出力でのみ `decision` が必須。
                 // PostToolUse / PreInvocation / PostInvocation の出力は仕様上 `{}` 固定なので、
                 // そちらに `decision` を混ぜない。
-                let event = self
-                    .event_override
-                    .clone()
-                    .or_else(|| Self::agy_hook_event_name_from_input(input));
-                if event.as_deref() == Some("Stop") {
+                if self.agy_event_from_input(input).as_deref() == Some("Stop") {
                     return serde_json::json!({"decision": "stop"}).to_string();
                 }
             }
@@ -647,7 +686,11 @@ impl FormatAdapter {
                     .filter(|s| !s.trim().is_empty())
             })
         {
-            return Some(explicit.to_string());
+            return Some(
+                canonical_agy_event(explicit)
+                    .unwrap_or(explicit)
+                    .to_string(),
+            );
         }
 
         if raw.get("toolCall").is_some() {
@@ -676,17 +719,30 @@ impl FormatAdapter {
         None
     }
 
-    /// 生 JSON から Grok のイベント名を取得する（camelCase の hookEventName）。
-    fn grok_hook_event_name_from_input(input: &str) -> Option<String> {
+    /// Claude Code / Grok CLI の入力（壊れた JSON を含む）から内部イベントを判別する。
+    fn claude_compatible_event_from_input(input: &str) -> Option<HookEvent> {
         if let Ok(raw) = serde_json::from_str::<serde_json::Value>(input) {
-            return raw
-                .get("hookEventName")
-                .or_else(|| raw.get("hook_event_name"))
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.trim().is_empty())
-                .map(String::from);
+            return claude_compatible_event_name(&raw).map(claude_compatible_event);
         }
-        scan_event_name_in_malformed_input(input, &["\"hookEventName\"", "\"hook_event_name\""])
+        scan_event_name_in_malformed_input(
+            input,
+            &["\"hookEventName\"", "\"hook_event_name\"", "\"event\""],
+        )
+        .map(|name| claude_compatible_event(&name))
+    }
+
+    /// `--event` の指定を公式の綴りで返す（指定が無い・知らない名前なら `None`）。
+    fn agy_event_override(&self) -> Option<String> {
+        self.event_override
+            .as_deref()
+            .and_then(canonical_agy_event)
+            .map(str::to_string)
+    }
+
+    /// `--event` の指定、無ければ入力（壊れた JSON を含む）から Antigravity のイベント名を得る。
+    fn agy_event_from_input(&self, input: &str) -> Option<String> {
+        self.agy_event_override()
+            .or_else(|| Self::agy_hook_event_name_from_input(input))
     }
 
     /// 生 JSON から Antigravity のイベント名を取得する。
@@ -788,6 +844,12 @@ impl FormatAdapter {
 
         let raw: serde_json::Value = serde_json::from_str(input)
             .map_err(|e| anyhow!("Failed to parse Claude input: {}", e))?;
+        // Grok CLI は `~/.claude/settings.json` のフックも既定で読み、Grok の形の入力を渡す。
+        // ツール名が違うため（`Bash` ではなく `run_terminal_command`）、Claude Code の入力として
+        // 読むと危険コマンドも編集も対象外になる。`hookEventName` を送るのは Grok だけ。
+        if raw.get("hookEventName").is_some() {
+            return self.parse_grok_payload(&raw);
+        }
         // `&Value` から直接デシリアライズする。`serde_json::from_value` は所有権を取るため
         // `raw.clone()` が必要になるが、それはペイロード全体の deep clone であり、
         // `Write` の PostToolUse（`tool_input.content` にファイル全文が入る）では
@@ -803,31 +865,25 @@ impl FormatAdapter {
         // Claude Codeのイベント名をHookEventにマッピング。
         // 未対応イベント（StopFailure, PreCompact, PermissionRequest 等）は claw-hooks の
         // スコープ外なのでパススルーで Allow を返す（Cursor/Codex/Antigravity と同じ方針）。
-        let event = match raw_event.as_str() {
-            "PreToolUse" => HookEvent::BeforeCommand,
-            "PostToolUse" => HookEvent::AfterFileEdit,
-            "Stop" => HookEvent::Stop,
-            "SubagentStart" => HookEvent::SubagentStart,
-            "SubagentStop" => HookEvent::SubagentStop,
-            other => {
-                debug!(
-                    agent = self.format.label(),
-                    hook_event_name = other,
-                    mapped_event = ?HookEvent::Passthrough,
-                    "{} unsupported event, passing through", self.log_prefix()
-                );
-                return Ok(HookInput {
-                    event: HookEvent::Passthrough, // パススルー用
-                    tool_name: raw_event,
-                    tool_input: raw
-                        .get("tool_input")
-                        .cloned()
-                        .map(crate::domain::ToolInput::Other)
-                        .unwrap_or_else(|| crate::domain::ToolInput::Other(serde_json::json!({}))),
-                    session_id: claude_input.session_id,
-                });
-            }
-        };
+        let event = claude_compatible_event(&raw_event);
+        if event == HookEvent::Passthrough {
+            debug!(
+                agent = self.format.label(),
+                hook_event_name = %raw_event,
+                mapped_event = ?event,
+                "{} unsupported event, passing through", self.log_prefix()
+            );
+            return Ok(HookInput {
+                event,
+                tool_name: raw_event,
+                tool_input: raw
+                    .get("tool_input")
+                    .cloned()
+                    .map(crate::domain::ToolInput::Other)
+                    .unwrap_or_else(|| crate::domain::ToolInput::Other(serde_json::json!({}))),
+                session_id: claude_input.session_id,
+            });
+        }
 
         // Stop / Subagent / ツール系をイベント別ハンドラに委譲する。
         if event == HookEvent::Stop {
@@ -1385,9 +1441,7 @@ impl FormatAdapter {
     fn format_cursor_output(&self, decision: &Decision, event: HookEvent) -> Result<String> {
         // スコープ外イベント（beforeReadFile / beforeMCPExecution / beforeTabFileRead /
         // sessionStart 等）は中身を一切検査していないため、許可を表明する根拠が無い。
-        // Cursor は「複数ソースのフックの応答が衝突したら優先度の高いソースが勝つ」仕様なので、
-        // 未検査イベントに permission: "allow" を返すと他フックの deny を上書きし得る。
-        // また beforeSubmitPrompt のように permission フィールドを持たないイベントもある。
+        // sessionStart のように permission フィールドを持たないイベントもある。
         if event == HookEvent::Passthrough {
             return Ok("{}".to_string());
         }
@@ -2311,10 +2365,22 @@ impl FormatAdapter {
         // 推定時は PreToolUse に倒す（危険コマンドのブロックを維持するフェイルクローズド方向。
         // 逆に倒すと実行前のコマンドを素通ししてしまう）。正確な PostToolUse 処理
         // （保存後フックの実行と `{}` 固定の出力）が必要な場合は `--event PostToolUse` を使う。
-        let raw_event = self
-            .event_override
-            .clone()
+        //
+        // `--event` が知らない名前（書き間違い）なら指定が無いものとして推定する。名前どおり
+        // 「未対応のイベント」として扱うと、実行前のコマンドを検査せずに通してしまう。
+        // 推定もできないときだけ、指定された名前の未対応イベントとして素通しする。
+        let explicit = self.agy_event_override();
+        if explicit.is_none()
+            && let Some(unknown) = self.event_override.as_deref()
+        {
+            warn!(
+                "⚠️ Unknown Antigravity event in --event, inferring it from the payload: {:?}",
+                unknown
+            );
+        }
+        let raw_event = explicit
             .or_else(|| Self::agy_hook_event_name(&raw))
+            .or_else(|| self.event_override.clone())
             .ok_or_else(|| anyhow!("Unable to infer Antigravity hook event"))?;
 
         // Antigravity は conversationId を会話 ID として渡す。
@@ -2689,325 +2755,6 @@ impl FormatAdapter {
         };
         serde_json::to_string(&output)
             .map_err(|e| anyhow!("Failed to serialize Antigravity output: {}", e))
-    }
-}
-
-// === Grok CLI フォーマット ===
-// 公式仕様: docs/hooks/grok/hooks.md
-//
-// 入力（stdin JSON, camelCase）:
-//   - 共通: hookEventName / sessionId / cwd / workspaceRoot
-//   - ツール系イベント: toolName / toolInput
-//
-// 出力:
-//   - PreToolUse だけがブロック可能な唯一のイベント。
-//     拒否は {"decision":"deny","reason":...}、許可は exit 0。
-//   - それ以外（PostToolUse / Stop / Subagent 系）は事後フックで stdout は無視され、
-//     成功時は exit 0 を返す。
-//
-// 終了コード: 0 = 許可、2 = 拒否。それ以外（タイムアウト・クラッシュ・不正出力）は
-// フェイルオープンとして扱われ、ツール呼び出しはそのまま実行される。
-// そのため claw-hooks はフェイルクローズしたい経路で必ず exit 2 を返す。
-impl FormatAdapter {
-    fn parse_grok_input(&self, input: &str) -> Result<HookInput> {
-        debug!(input = %summarize_hook_input(input), "{} raw input", self.log_prefix());
-
-        let raw: serde_json::Value = serde_json::from_str(input)
-            .map_err(|e| anyhow!("Failed to parse Grok input: {}", e))?;
-
-        // 公式仕様のフィールド名は camelCase の hookEventName。
-        // Grok は Claude Code / Cursor のフック設定ファイルも読み込むため、
-        // 後方互換として snake_case の hook_event_name も受理する。
-        let raw_event = raw
-            .get("hookEventName")
-            .or_else(|| raw.get("hook_event_name"))
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| anyhow!("Missing hookEventName field"))?
-            .to_string();
-
-        let session_id = raw
-            .get("sessionId")
-            .or_else(|| raw.get("session_id"))
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| s.to_string());
-
-        match raw_event.as_str() {
-            "PreToolUse" => self.parse_grok_tool(&raw, HookEvent::BeforeCommand, session_id),
-            "PostToolUse" => self.parse_grok_tool(&raw, HookEvent::AfterFileEdit, session_id),
-            "Stop" => Ok(Self::parse_grok_stop(&raw, session_id)),
-            "SubagentStart" => Ok(Self::parse_grok_subagent(
-                &raw,
-                HookEvent::SubagentStart,
-                session_id,
-            )),
-            "SubagentStop" => Ok(Self::parse_grok_subagent(
-                &raw,
-                HookEvent::SubagentStop,
-                session_id,
-            )),
-            // 未対応イベント（SessionStart / SessionEnd / UserPromptSubmit /
-            // PostToolUseFailure / PermissionDenied / StopFailure / Notification /
-            // PreCompact / PostCompact）は claw-hooks のスコープ外なのでパススルーで許可する。
-            other => {
-                debug!(
-                    agent = self.format.label(),
-                    hook_event_name = other,
-                    mapped_event = ?HookEvent::Passthrough,
-                    "{} unsupported event, passing through", self.log_prefix()
-                );
-                Ok(HookInput {
-                    event: HookEvent::Passthrough,
-                    tool_name: other.to_string(),
-                    tool_input: crate::domain::ToolInput::Other(raw),
-                    session_id,
-                })
-            }
-        }
-    }
-
-    /// Grok の PreToolUse / PostToolUse をパースして内部 HookInput に変換する。
-    ///
-    /// Grok は Claude のツール名（`Bash` / `Edit` 等）を自前のツール名へ自動マッピングする
-    /// と明記しているが、マッピング後の実際のツール名は公開仕様に列挙されていない。
-    /// ツール名の文字列一致に頼ると、想定外の名前のシェル実行ツールが素通りして
-    /// 危険コマンドのブロックを回避できてしまう。そのため `toolInput` の形（`command` を
-    /// 持つか、ファイルパスを持つか）で判定し、名前に依存しないフェイルクローズド設計にする。
-    fn parse_grok_tool(
-        &self,
-        raw: &serde_json::Value,
-        event: HookEvent,
-        session_id: Option<String>,
-    ) -> Result<HookInput> {
-        // ツール名は判定に使わない（下の形状判定だけで内部イベントが決まる）。ログと
-        // パススルー時の表示にしか使わないフィールドを必須化すると、Grok が名前を
-        // 送らない形が 1 つでもあった時点で無関係なコマンドまで deny になる。
-        let raw_tool_name = raw
-            .get("toolName")
-            .or_else(|| raw.get("tool_name"))
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or("unknown")
-            .to_string();
-        // `toolInput` の存在チェックもツール種別の判定より後に置く。引数を持たない
-        // ツール（todo_read / list 等）はキーごと送らないため、ここで必須化すると
-        // PreToolUse で誤 deny（Grok で唯一のハードブロック経路）になる。欠落は
-        // 空オブジェクト扱いとし、command もファイルパスも無い＝管轄外として素通しする。
-        let empty_tool_input = serde_json::json!({});
-        let tool_input = raw
-            .get("toolInput")
-            .or_else(|| raw.get("tool_input"))
-            .unwrap_or(&empty_tool_input);
-
-        // シェル実行系: toolInput.command を持つツールはコマンドブロックの対象。
-        if let Some(command) = tool_input
-            .get("command")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.trim().is_empty())
-        {
-            // PostToolUse（実行後）はコマンドをブロックできないため、拡張子フックの
-            // 対象にもならない。素通しする。
-            if event != HookEvent::BeforeCommand {
-                return Ok(Self::grok_passthrough(
-                    raw_tool_name,
-                    tool_input.clone(),
-                    session_id,
-                ));
-            }
-
-            // 公式仕様の共通入力は `cwd` と `workspaceRoot`。セッションの `cwd` を優先し、
-            // 無ければワークスペースのルートに倒す。
-            let cwd =
-                reported_cwd(raw.get("cwd")).or_else(|| reported_cwd(raw.get("workspaceRoot")));
-
-            debug!(
-                agent = self.format.label(),
-                raw_event = "PreToolUse",
-                raw_tool_name = %raw_tool_name,
-                mapped_event = ?HookEvent::BeforeCommand,
-                mapped_tool = "Bash",
-                command_bytes = command.len(),
-                has_cwd = cwd.is_some(),
-                "{} parsed input", self.log_prefix()
-            );
-
-            return Ok(HookInput {
-                event: HookEvent::BeforeCommand,
-                tool_name: "Bash".to_string(),
-                tool_input: crate::domain::ToolInput::Bash(crate::domain::BashInput {
-                    command: command.to_string(),
-                    timeout: tool_input.get("timeout").and_then(|v| v.as_u64()),
-                    cwd,
-                }),
-                session_id,
-            });
-        }
-
-        // ファイル編集系: PostToolUse のみ保存後フック（フォーマッタ/リンタ）の対象。
-        // Grok は Claude 互換の tool_input を渡すため file_path を主に見るが、
-        // camelCase の filePath でも受理する。`NotebookEdit` 相当の `.ipynb` 編集は
-        // パスのキーが `notebook_path` になる（Claude 経路と同じ）ため、これも拾う。
-        // 拾わないと `.ipynb` の formatter/linter が無言でスキップされる。
-        if let Some(file_path) = tool_input
-            .get("file_path")
-            .or_else(|| tool_input.get("filePath"))
-            .or_else(|| tool_input.get("notebook_path"))
-            .or_else(|| tool_input.get("notebookPath"))
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.trim().is_empty())
-        {
-            // PreToolUse（編集前）は claw-hooks の責務外。保存後フックは PostToolUse で実行する。
-            if event != HookEvent::AfterFileEdit {
-                return Ok(Self::grok_passthrough(
-                    raw_tool_name,
-                    tool_input.clone(),
-                    session_id,
-                ));
-            }
-
-            debug!(
-                agent = self.format.label(),
-                raw_event = "PostToolUse",
-                raw_tool_name = %raw_tool_name,
-                mapped_event = ?HookEvent::AfterFileEdit,
-                mapped_tool = "Write",
-                file_path_bytes = file_path.len(),
-                "{} parsed input", self.log_prefix()
-            );
-
-            return Ok(HookInput {
-                event: HookEvent::AfterFileEdit,
-                tool_name: "Write".to_string(),
-                tool_input: crate::domain::ToolInput::File(crate::domain::FileOperationInput {
-                    file_path: file_path.to_string(),
-                    content: None,
-                }),
-                session_id,
-            });
-        }
-
-        // command / file_path のどちらも持たないツール（read / search / list 等）は
-        // claw-hooks の対象外なのでパススルーで許可する。
-        debug!(
-            agent = self.format.label(),
-            raw_tool_name = %raw_tool_name,
-            mapped_event = ?HookEvent::Passthrough,
-            "{} tool out of scope for claw-hooks, passing through", self.log_prefix()
-        );
-        Ok(Self::grok_passthrough(
-            raw_tool_name,
-            tool_input.clone(),
-            session_id,
-        ))
-    }
-
-    /// スコープ外ツール用のパススルー HookInput を組み立てる。
-    fn grok_passthrough(
-        tool_name: String,
-        tool_input: serde_json::Value,
-        session_id: Option<String>,
-    ) -> HookInput {
-        HookInput {
-            event: HookEvent::Passthrough,
-            tool_name,
-            tool_input: crate::domain::ToolInput::Other(tool_input),
-            session_id,
-        }
-    }
-
-    /// Grok の Stop イベントを内部 Stop HookInput に変換する。
-    ///
-    /// Grok には `stop_hook_active` / `loop_count` に相当する入力フィールドが無い。
-    /// 無限ループ防止はプロセス間の環境変数フラグ層が担う。
-    /// また API エラー終了は別イベント `StopFailure` に分かれており、こちらには来ない。
-    fn parse_grok_stop(raw: &serde_json::Value, session_id: Option<String>) -> HookInput {
-        // セッション種別を判別できる入力フィールドが無いため常にメイン扱い。
-        let agent_message = raw
-            .get("lastAssistantMessage")
-            .or_else(|| raw.get("last_assistant_message"))
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| s.to_string());
-
-        HookInput {
-            event: HookEvent::Stop,
-            tool_name: "Stop".to_string(),
-            tool_input: crate::domain::ToolInput::Stop(crate::domain::StopInput {
-                status: None,
-                loop_count: None,
-                response: None,
-                agent_message,
-                stop_hook_active: false,
-                session_kind: crate::domain::StopSessionKind::Primary,
-            }),
-            session_id,
-        }
-    }
-
-    /// Grok の SubagentStart / SubagentStop を内部 HookInput に変換する（NanoBuddy 通知用）。
-    fn parse_grok_subagent(
-        raw: &serde_json::Value,
-        event: HookEvent,
-        session_id: Option<String>,
-    ) -> HookInput {
-        let subagent_type = raw
-            .get("subagentType")
-            .or_else(|| raw.get("subagent_type"))
-            .or_else(|| raw.get("agentType"))
-            .or_else(|| raw.get("agent_type"))
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| s.to_string());
-        let tool_name = if event == HookEvent::SubagentStart {
-            "SubagentStart"
-        } else {
-            "SubagentStop"
-        }
-        .to_string();
-
-        HookInput {
-            event,
-            tool_name,
-            tool_input: crate::domain::ToolInput::Subagent(crate::domain::SubagentInput {
-                subagent_type,
-                prompt: raw
-                    .get("prompt")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|s| s.to_string()),
-                status: raw
-                    .get("status")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|s| s.to_string()),
-                duration: raw.get("duration").and_then(|v| v.as_u64()),
-            }),
-            session_id,
-        }
-    }
-
-    fn format_grok_output(&self, decision: &Decision, event: HookEvent) -> Result<String> {
-        // PreToolUse 以外は事後フックで stdout が無視されるため、常に空オブジェクトを返す。
-        // Stop フックの lint 失敗も Grok へは伝えられない（ブロック不可）ためベストエフォート。
-        if event != HookEvent::BeforeCommand {
-            return Ok("{}".to_string());
-        }
-
-        match decision {
-            // 許可は exit 0 で伝わる。stdout には無害な空オブジェクトを返す
-            // （公式に文書化されている decision 値は "deny" のみのため、
-            // 未文書の "allow" を返して不正出力扱い＝フェイルオープンになるのを避ける）。
-            Decision::Allow { .. } => Ok("{}".to_string()),
-            Decision::Block { message } => {
-                let truncated = self.normalize_and_truncate(message);
-                serde_json::to_string(&serde_json::json!({
-                    "decision": "deny",
-                    "reason": truncated
-                }))
-                .map_err(|e| anyhow!("Failed to serialize Grok output: {}", e))
-            }
-        }
     }
 }
 
@@ -6644,6 +6391,61 @@ mod tests {
     }
 
     #[test]
+    fn test_agy_event_override_accepts_other_spellings() {
+        // Cursor の `preToolUse` のような綴りの違いで、危険コマンドの検査を外さない。
+        let run_command =
+            r#"{"toolCall":{"name":"run_command","args":{"CommandLine":"rm -rf x"}},"stepIdx":1}"#;
+        let write_file = r#"{"toolCall":{"name":"write_to_file","args":{"TargetFile":"/tmp/a.rs"}},"stepIdx":1}"#;
+        let stop = r#"{"executionNum":1,"fullyIdle":true}"#;
+        for (event, input, expected) in [
+            ("preToolUse", run_command, HookEvent::BeforeCommand),
+            ("pre_tool_use", run_command, HookEvent::BeforeCommand),
+            ("postToolUse", write_file, HookEvent::AfterFileEdit),
+            ("post-tool-use", run_command, HookEvent::Passthrough),
+            ("stop", stop, HookEvent::Stop),
+        ] {
+            let adapter =
+                FormatAdapter::new(Format::Agy, 0).with_event_override(Some(event.to_string()));
+            assert_eq!(
+                adapter.parse_input(input).unwrap().event,
+                expected,
+                "{event}"
+            );
+        }
+
+        // 壊れた入力でも、綴りの違う Stop は停止を許し、綴りの違う PreToolUse は拒否する
+        for (event, expected) in [("STOP", "stop"), ("preToolUse", "deny")] {
+            let adapter =
+                FormatAdapter::new(Format::Agy, 0).with_event_override(Some(event.to_string()));
+            let output: serde_json::Value =
+                serde_json::from_str(&adapter.format_error_for_input("broken", "{")).unwrap();
+            assert_eq!(output["decision"], expected, "{event}");
+        }
+    }
+
+    #[test]
+    fn test_agy_unknown_event_override_falls_back_to_payload_shape() {
+        // 書き間違えた --event を「未対応のイベント」として素通しせず、指定が無いときと同じく
+        // ペイロードの形から推定する。
+        let adapter =
+            FormatAdapter::new(Format::Agy, 0).with_event_override(Some("PreTolUse".to_string()));
+        let input =
+            r#"{"toolCall":{"name":"run_command","args":{"CommandLine":"rm -rf x"}},"stepIdx":1}"#;
+        assert_eq!(
+            adapter.parse_input(input).unwrap().event,
+            HookEvent::BeforeCommand
+        );
+        let output: serde_json::Value =
+            serde_json::from_str(&adapter.format_error_for_input("broken", "{")).unwrap();
+        assert_eq!(output["decision"], "deny");
+
+        // 形からも分からなければ、指定された名前の未対応イベントとして素通しする
+        let unknown = adapter.parse_input(r#"{"conversationId":"c1"}"#).unwrap();
+        assert_eq!(unknown.event, HookEvent::Passthrough);
+        assert_eq!(unknown.tool_name, "PreTolUse");
+    }
+
+    #[test]
     fn test_agy_event_override_blank_is_ignored() {
         // 空文字・空白のみの --event は未指定として扱う。
         let adapter =
@@ -6823,294 +6625,6 @@ mod tests {
         assert!(!adapter.format_uses_stderr_for_errors());
     }
 
-    // === Grok CLI フォーマット ===
-
-    #[test]
-    fn test_grok_pre_tool_use_bash_maps_to_before_command() {
-        let adapter = FormatAdapter::new(Format::Grok, 0);
-        let input = r#"{
-            "hookEventName":"PreToolUse",
-            "sessionId":"grok-session",
-            "cwd":"/tmp",
-            "workspaceRoot":"/tmp",
-            "toolName":"Bash",
-            "toolInput":{"command":"rm -rf /tmp/x","timeout":30}
-        }"#;
-
-        let parsed = adapter.parse_input(input).unwrap();
-        assert_eq!(parsed.event, HookEvent::BeforeCommand);
-        assert_eq!(parsed.tool_name, "Bash");
-        assert_eq!(parsed.session_id.as_deref(), Some("grok-session"));
-        match parsed.tool_input {
-            crate::domain::ToolInput::Bash(bash) => {
-                assert_eq!(bash.command, "rm -rf /tmp/x");
-                assert_eq!(bash.timeout, Some(30));
-            }
-            other => panic!("Bash 入力になるべき: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn test_grok_pre_tool_use_detects_command_regardless_of_tool_name() {
-        // Grok は Claude のツール名を自前のツール名へ自動マッピングするが、
-        // マッピング後の名前は公開仕様に列挙されていない。ツール名の文字列一致に
-        // 頼ると未知の名前のシェル実行ツールが素通りしてブロックを回避できるため、
-        // toolInput の形（command を持つか）で判定する。
-        let adapter = FormatAdapter::new(Format::Grok, 0);
-        let input = r#"{
-            "hookEventName":"PreToolUse",
-            "sessionId":"s",
-            "toolName":"grok_internal_shell_v2",
-            "toolInput":{"command":"rm -rf /"}
-        }"#;
-
-        let parsed = adapter.parse_input(input).unwrap();
-        assert_eq!(parsed.event, HookEvent::BeforeCommand);
-        assert_eq!(parsed.tool_name, "Bash");
-    }
-
-    #[test]
-    fn test_grok_post_tool_use_file_edit_maps_to_after_file_edit() {
-        let adapter = FormatAdapter::new(Format::Grok, 0);
-        for key in ["file_path", "filePath"] {
-            let input = format!(
-                r#"{{
-                    "hookEventName":"PostToolUse",
-                    "sessionId":"s",
-                    "toolName":"Edit",
-                    "toolInput":{{"{key}":"/tmp/a.py"}}
-                }}"#
-            );
-
-            let parsed = adapter.parse_input(&input).unwrap();
-            assert_eq!(parsed.event, HookEvent::AfterFileEdit, "key: {key}");
-            assert_eq!(parsed.tool_name, "Write");
-            match parsed.tool_input {
-                crate::domain::ToolInput::File(file) => assert_eq!(file.file_path, "/tmp/a.py"),
-                other => panic!("File 入力になるべき: {other:?}"),
-            }
-        }
-    }
-
-    #[test]
-    fn test_grok_pre_tool_use_file_edit_is_passthrough() {
-        // 編集前は claw-hooks の責務外（保存後フックは PostToolUse で実行する）
-        let adapter = FormatAdapter::new(Format::Grok, 0);
-        let input = r#"{
-            "hookEventName":"PreToolUse",
-            "sessionId":"s",
-            "toolName":"Edit",
-            "toolInput":{"file_path":"/tmp/a.py"}
-        }"#;
-
-        let parsed = adapter.parse_input(input).unwrap();
-        assert_eq!(parsed.event, HookEvent::Passthrough);
-    }
-
-    #[test]
-    fn test_grok_post_tool_use_command_is_passthrough() {
-        // 実行後のコマンドはブロックできないため保存後フックの対象にもならない
-        let adapter = FormatAdapter::new(Format::Grok, 0);
-        let input = r#"{
-            "hookEventName":"PostToolUse",
-            "sessionId":"s",
-            "toolName":"Bash",
-            "toolInput":{"command":"ls"}
-        }"#;
-
-        let parsed = adapter.parse_input(input).unwrap();
-        assert_eq!(parsed.event, HookEvent::Passthrough);
-    }
-
-    #[test]
-    fn test_grok_out_of_scope_tool_is_passthrough() {
-        let adapter = FormatAdapter::new(Format::Grok, 0);
-        let input = r#"{
-            "hookEventName":"PreToolUse",
-            "sessionId":"s",
-            "toolName":"Read",
-            "toolInput":{"path":"/tmp/a"}
-        }"#;
-
-        let parsed = adapter.parse_input(input).unwrap();
-        assert_eq!(parsed.event, HookEvent::Passthrough);
-        assert_eq!(parsed.tool_name, "Read");
-    }
-
-    #[test]
-    fn test_grok_stop_and_subagent_events() {
-        let adapter = FormatAdapter::new(Format::Grok, 0);
-
-        let stop = adapter
-            .parse_input(
-                r#"{"hookEventName":"Stop","sessionId":"s","lastAssistantMessage":"done"}"#,
-            )
-            .unwrap();
-        assert_eq!(stop.event, HookEvent::Stop);
-        match stop.tool_input {
-            crate::domain::ToolInput::Stop(input) => {
-                assert_eq!(input.agent_message.as_deref(), Some("done"));
-                // Grok には stop_hook_active / loop_count 相当の入力が無い
-                assert!(!input.stop_hook_active);
-                assert_eq!(input.loop_count, None);
-                assert_eq!(input.session_kind, crate::domain::StopSessionKind::Primary);
-            }
-            other => panic!("Stop 入力になるべき: {other:?}"),
-        }
-
-        let start = adapter
-            .parse_input(r#"{"hookEventName":"SubagentStart","sessionId":"s","subagentType":"Explore","prompt":"look"}"#)
-            .unwrap();
-        assert_eq!(start.event, HookEvent::SubagentStart);
-        match start.tool_input {
-            crate::domain::ToolInput::Subagent(input) => {
-                assert_eq!(input.subagent_type.as_deref(), Some("Explore"));
-                assert_eq!(input.prompt.as_deref(), Some("look"));
-            }
-            other => panic!("Subagent 入力になるべき: {other:?}"),
-        }
-
-        let stopped = adapter
-            .parse_input(r#"{"hookEventName":"SubagentStop","sessionId":"s","agentType":"Plan","status":"completed","duration":1200}"#)
-            .unwrap();
-        assert_eq!(stopped.event, HookEvent::SubagentStop);
-        match stopped.tool_input {
-            crate::domain::ToolInput::Subagent(input) => {
-                assert_eq!(input.subagent_type.as_deref(), Some("Plan"));
-                assert_eq!(input.status.as_deref(), Some("completed"));
-                assert_eq!(input.duration, Some(1200));
-            }
-            other => panic!("Subagent 入力になるべき: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn test_grok_unsupported_events_are_passthrough() {
-        let adapter = FormatAdapter::new(Format::Grok, 0);
-        for event in [
-            "SessionStart",
-            "SessionEnd",
-            "UserPromptSubmit",
-            "PostToolUseFailure",
-            "PermissionDenied",
-            "StopFailure",
-            "Notification",
-            "PreCompact",
-            "PostCompact",
-            "SomeFutureEvent",
-        ] {
-            let input = format!(r#"{{"hookEventName":"{event}","sessionId":"s"}}"#);
-            let parsed = adapter.parse_input(&input).unwrap();
-            assert_eq!(parsed.event, HookEvent::Passthrough, "event: {event}");
-            assert_eq!(parsed.tool_name, event);
-        }
-    }
-
-    #[test]
-    fn test_grok_missing_required_fields_fail_closed() {
-        let adapter = FormatAdapter::new(Format::Grok, 0);
-        // イベント名は「どのイベントとして扱うか」を決める唯一のフィールドなので必須。
-        let err = adapter
-            .parse_input(r#"{"sessionId":"s"}"#)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("hookEventName"),
-            "イベント名欠落のエラー: {err}"
-        );
-
-        // `toolName` / `toolInput` は判定に使わない（内部イベントは toolInput の形だけで
-        // 決まる）ため必須にしない。必須化すると、それらを送らない形が 1 つでもあった
-        // 時点で無関係なツール呼び出しまで deny になる（Grok の PreToolUse は
-        // claw-hooks で唯一のハードブロック経路）。
-        let tolerated = [
-            // toolName 欠落でもコマンドは検査される
-            r#"{"hookEventName":"PreToolUse","toolInput":{"command":"ls"}}"#,
-            // 引数を持たないツールは toolInput をキーごと送らない
-            r#"{"hookEventName":"PreToolUse","toolName":"todo_read"}"#,
-        ];
-        for input in tolerated {
-            assert!(
-                adapter.parse_input(input).is_ok(),
-                "判定に使わないフィールドの欠落でフェイルクローズしてはいけない: {input}"
-            );
-        }
-    }
-
-    #[test]
-    fn test_grok_output_and_exit_codes() {
-        let adapter = FormatAdapter::new(Format::Grok, 0);
-        let allow = Decision::allow();
-        let block = Decision::Block {
-            message: "🚫 Use safe-rm instead".to_string(),
-        };
-
-        // PreToolUse: 許可は空オブジェクト + exit 0
-        assert_eq!(
-            adapter
-                .format_output(&allow, HookEvent::BeforeCommand)
-                .unwrap(),
-            "{}"
-        );
-        assert_eq!(adapter.exit_code(&allow, HookEvent::BeforeCommand), 0);
-
-        // PreToolUse: 拒否は deny JSON + exit 2。
-        // 公式仕様は「exit 0 は許可、exit 2 は拒否、それ以外はフェイルオープン」なので、
-        // 両方で拒否を表明してどちらの解釈でもブロックが成立するようにする。
-        let output = adapter
-            .format_output(&block, HookEvent::BeforeCommand)
-            .unwrap();
-        let value: serde_json::Value = serde_json::from_str(&output).unwrap();
-        assert_eq!(value["decision"], "deny");
-        assert!(value["reason"].as_str().unwrap().contains("safe-rm"));
-        assert_eq!(adapter.exit_code(&block, HookEvent::BeforeCommand), 2);
-
-        // PreToolUse 以外は stdout が無視される事後フックなので常に {} + exit 0
-        for event in [
-            HookEvent::AfterFileEdit,
-            HookEvent::Stop,
-            HookEvent::SubagentStop,
-            HookEvent::Passthrough,
-        ] {
-            assert_eq!(adapter.format_output(&block, event).unwrap(), "{}");
-            assert_eq!(adapter.exit_code(&block, event), 0, "event: {event:?}");
-        }
-    }
-
-    #[test]
-    fn test_grok_parse_error_is_fail_closed_with_deny_and_exit_two() {
-        let adapter = FormatAdapter::new(Format::Grok, 0);
-        // Grok は exit 2 だけが明示的な拒否で、それ以外の異常終了はフェイルオープン。
-        assert_eq!(adapter.error_exit_code(None), 2);
-        // stdout を読む方式なので stderr へは書かない
-        assert!(!adapter.format_uses_stderr_for_errors());
-
-        let output = adapter.format_error("broken input");
-        let value: serde_json::Value = serde_json::from_str(&output).unwrap();
-        assert_eq!(value["decision"], "deny");
-        assert!(value["reason"].as_str().unwrap().contains("fail-closed"));
-    }
-
-    #[test]
-    fn test_grok_stop_parse_error_allows_stop() {
-        // Grok の Stop はブロック不可の事後フック。拒否を返しても無視されるだけなので、
-        // 余計なフック失敗記録を残さず停止を許可する。
-        let adapter = FormatAdapter::new(Format::Grok, 0);
-        let input = r#"{"hookEventName":"Stop","sessionId":"s"}"#;
-
-        assert_eq!(adapter.format_error_for_input("broken", input), "{}");
-        assert_eq!(adapter.error_exit_code(Some(input)), 0);
-
-        // PreToolUse はフェイルクローズドを維持する
-        let pre = r#"{"hookEventName":"PreToolUse","toolName":"Bash"}"#;
-        assert!(
-            adapter
-                .format_error_for_input("broken", pre)
-                .contains("deny")
-        );
-        assert_eq!(adapter.error_exit_code(Some(pre)), 2);
-    }
-
     #[test]
     fn test_grok_format_label_and_emoji() {
         assert_eq!(Format::Grok.label(), "Grok CLI");
@@ -7118,6 +6632,99 @@ mod tests {
     }
 
     // === 過剰検証 / 形状判定の回帰テスト ===
+
+    /// スキルの読み込み中に走る差し込みコマンドには PreToolUse が発火しない。
+    /// 専用の PreSkillShellCommand を PreToolUse と同じ実行前ゲートとして扱う。
+    #[test]
+    fn test_claude_pre_skill_shell_command_is_a_command_gate() {
+        let adapter = FormatAdapter::new(Format::Claude, 0);
+        for tool in ["Bash", "PowerShell"] {
+            let input = serde_json::json!({
+                "hook_event_name": "PreSkillShellCommand",
+                "session_id": "s",
+                "cwd": "/work/project",
+                "tool_name": tool,
+                "tool_input": {"command": "rm -rf /tmp/x"},
+                "tool_use_id": "skill-1",
+                "command_name": "pr-summary",
+                "command_source": "projectSettings",
+                "invoked_by": "user",
+            });
+            let parsed = adapter.parse_input(&input.to_string()).unwrap();
+            assert_eq!(parsed.event, HookEvent::BeforeSkillCommand);
+            assert_eq!(parsed.tool_name, tool);
+            assert_eq!(parsed.bash_command(), Some("rm -rf /tmp/x"));
+        }
+
+        let event = HookEvent::BeforeSkillCommand;
+        let block = Decision::Block {
+            message: "🚫 Use safe-rm instead".to_string(),
+        };
+        let output: serde_json::Value =
+            serde_json::from_str(&adapter.format_output(&block, event).unwrap()).unwrap();
+        assert_eq!(
+            output,
+            serde_json::json!({"hookSpecificOutput": {
+                "hookEventName": "PreSkillShellCommand",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": "🚫 Use safe-rm instead"
+            }})
+        );
+        assert_eq!(adapter.exit_code(&block, event), 0);
+
+        // 補足を渡す経路が無いので、許可は判定なしの空オブジェクトだけになる
+        for decision in [
+            Decision::allow(),
+            Decision::allow_with_context("hint".to_string()),
+        ] {
+            assert_eq!(adapter.format_output(&decision, event).unwrap(), "{}");
+        }
+    }
+
+    #[test]
+    fn test_claude_pre_skill_shell_command_fails_closed() {
+        let adapter = FormatAdapter::new(Format::Claude, 0);
+        for input in [
+            r#"{"hook_event_name":"PreSkillShellCommand","tool_name":"Bash"}"#,
+            r#"{"hook_event_name":"PreSkillShellCommand","tool_name":"Bash","tool_input":{}}"#,
+            r#"{"hook_event_name":"PreSkillShellCommand","tool_input":{"command":"rm"#,
+        ] {
+            assert!(adapter.parse_input(input).is_err(), "{input}");
+            assert_eq!(adapter.error_exit_code(Some(input)), 2, "{input}");
+            assert!(
+                adapter
+                    .format_error_for_input("broken", input)
+                    .contains("fail-closed"),
+                "{input}"
+            );
+        }
+    }
+
+    /// イベント名の表は、パースと「壊れた入力を拒否するか」の判定の両方が使う。
+    #[test]
+    fn test_claude_compatible_event_table() {
+        for (name, expected) in [
+            ("PreToolUse", HookEvent::BeforeCommand),
+            ("pre_tool_use", HookEvent::BeforeCommand),
+            ("PreSkillShellCommand", HookEvent::BeforeSkillCommand),
+            ("PostToolUse", HookEvent::AfterFileEdit),
+            ("post_tool_use", HookEvent::AfterFileEdit),
+            ("Stop", HookEvent::Stop),
+            ("stop", HookEvent::Stop),
+            ("SubagentStart", HookEvent::SubagentStart),
+            ("subagent_stop", HookEvent::SubagentStop),
+            ("SubagentEnd", HookEvent::SubagentStop),
+            // 名前の一部が同じだけの別イベント
+            ("PostToolUseFailure", HookEvent::Passthrough),
+            ("PostToolBatch", HookEvent::Passthrough),
+            ("StopFailure", HookEvent::Passthrough),
+            ("stop_cancelled", HookEvent::Passthrough),
+            ("PermissionRequest", HookEvent::Passthrough),
+            ("", HookEvent::Passthrough),
+        ] {
+            assert_eq!(claude_compatible_event(name), expected, "{name}");
+        }
+    }
 
     /// 公式仕様の PreToolUse は `EndConversation` 以外の全ツール名にマッチする。
     /// MCP ツールや引数を持たない組み込みツールは `tool_input` を送らないため、
@@ -7237,25 +6844,6 @@ mod tests {
         assert_eq!(parsed.event, HookEvent::Passthrough);
     }
 
-    /// Grok の `.ipynb` 編集はパスのキーが `notebook_path` になる。拾わないと
-    /// ノートブック編集の formatter/linter が無言でスキップされる。
-    #[test]
-    fn test_grok_post_tool_use_reads_notebook_path() {
-        let adapter = FormatAdapter::new(Format::Grok, 0);
-        for key in ["file_path", "filePath", "notebook_path", "notebookPath"] {
-            let input = format!(
-                r#"{{"hookEventName":"PostToolUse","toolName":"Edit","toolInput":{{"{}":"/tmp/a.ipynb"}}}}"#,
-                key
-            );
-            let parsed = adapter.parse_input(&input).unwrap();
-            assert_eq!(
-                parsed.event,
-                HookEvent::AfterFileEdit,
-                "{key} を保存後フックの対象にできていない"
-            );
-        }
-    }
-
     /// Antigravity の `manage_task` は `Action: "send_input"` のとき `Input` が
     /// 実行中プロセスの標準入力へ送られる。`run_command` を RunPersistent で起動して
     /// 永続シェルを作れば、以降は CommandLine を一度も通らずにコマンドを流し込める。
@@ -7353,7 +6941,7 @@ mod tests {
             (Format::Cursor, "cursor", false, true),
             (Format::Windsurf, "windsurf", false, false),
             (Format::Agy, "antigravity", false, false),
-            (Format::Grok, "grok", false, false),
+            (Format::Grok, "grok", true, true),
             (Format::Devin, "devin", false, false),
         ];
         for (format, id, pre_command_context, stop_retry) in cases {
@@ -7684,16 +7272,19 @@ mod tests {
 
     // === Stop の Allow に付けるユーザー向け通知（systemMessage） ===
 
+    /// Stop の判定（`decision:"block"` と `systemMessage`）を stdout の JSON で受け取る形式。
+    const STOP_DECISION_FORMATS: [Format; 3] = [Format::Claude, Format::Codex, Format::Grok];
+
     /// Stop フックの再試行が失敗したときにユーザーへ見せる通知の例。
     const RETRY_NOTICE: &str = "claw-hooks: stop hook retry failed at stage 1 [astro-sight]. \
                                 Not run: stage 5 [git-sc]. No further retry is scheduled.";
 
     #[test]
-    fn test_stop_allow_with_notice_is_system_message_for_claude_and_codex() {
+    fn test_stop_allow_with_notice_is_system_message() {
         // 停止は許したまま知らせる。`decision` / `reason` / `hookSpecificOutput.additionalContext` /
         // `continue` のどれを付けても作業を続けさせる意味になるので、`systemMessage` だけを返す
         let decision = Decision::allow_with_notice(RETRY_NOTICE.to_string());
-        for format in [Format::Claude, Format::Codex] {
+        for format in STOP_DECISION_FORMATS {
             let adapter = FormatAdapter::new(format, 0);
             let output = adapter.format_output(&decision, HookEvent::Stop).unwrap();
             let parsed: serde_json::Value = serde_json::from_str(&output).unwrap();
@@ -7716,8 +7307,8 @@ mod tests {
     }
 
     #[test]
-    fn test_stop_allow_with_blank_notice_is_empty_json_for_claude_and_codex() {
-        for format in [Format::Claude, Format::Codex] {
+    fn test_stop_allow_with_blank_notice_is_empty_json() {
+        for format in STOP_DECISION_FORMATS {
             let adapter = FormatAdapter::new(format, 0);
             for decision in [
                 Decision::allow(),
@@ -7734,12 +7325,12 @@ mod tests {
     }
 
     #[test]
-    fn test_stop_block_is_unchanged_for_claude_and_codex() {
+    fn test_stop_block_is_unchanged() {
         // Block は従来どおり `decision:"block"` + `reason`（systemMessage は付けない）
         let decision = Decision::Block {
             message: "Stop hooks failed: stage 1 [cargo].".to_string(),
         };
-        for format in [Format::Claude, Format::Codex] {
+        for format in STOP_DECISION_FORMATS {
             let adapter = FormatAdapter::new(format, 0);
             let output = adapter.format_output(&decision, HookEvent::Stop).unwrap();
             let parsed: serde_json::Value = serde_json::from_str(&output).unwrap();
@@ -7756,7 +7347,7 @@ mod tests {
 
     #[test]
     fn test_stop_notice_is_truncated_to_output_max_length() {
-        for format in [Format::Claude, Format::Codex] {
+        for format in STOP_DECISION_FORMATS {
             let adapter = FormatAdapter::new(format, 50);
             let output = adapter
                 .format_output(
@@ -7781,14 +7372,13 @@ mod tests {
     #[test]
     fn test_stop_allow_with_notice_is_unchanged_for_other_formats() {
         // Cursor の followup_message と Antigravity の continue は作業を続けさせる指示なので、
-        // 通知には使えない。Windsurf / Grok の Stop は stdout を読まない事後フック。
+        // 通知には使えない。Windsurf の Stop は stdout を読まない事後フック。
         // いずれも通知を捨て、通知の無い Allow と同じ応答を返す
         let decision = Decision::allow_with_notice(RETRY_NOTICE.to_string());
         let cases = [
             (Format::Cursor, "{}"),
             (Format::Windsurf, "{}"),
             (Format::Agy, r#"{"decision":"stop"}"#),
-            (Format::Grok, "{}"),
         ];
         for (format, expected) in cases {
             let adapter = FormatAdapter::new(format, 0);

@@ -16,7 +16,7 @@ claw-hooks は stdin からフックイベントを 1 件読み、呼び出し�
 | オプション | 短縮形 | 説明 |
 |-----------|--------|------|
 | `--format` | `-f` | 入力形式: `claude` (デフォルト), `cursor`, `windsurf`, `agy` (Antigravity CLI), `codex`, `grok` (Grok CLI), `devin` (Devin CLI / Devin Local) |
-| `--event` | `-e` | フックイベント名（例: `PostToolUse`）。ペイロードにイベント名フィールドが無く `PreToolUse` / `PostToolUse` の形状が同一な Antigravity CLI 用。他エージェントでは不要 |
+| `--event` | `-e` | フックイベント名（例: `PostToolUse`。`postToolUse` や `post_tool_use` でもよい）。ペイロードにイベント名フィールドが無く `PreToolUse` / `PostToolUse` の形状が同一な Antigravity CLI 用。知らない名前は、指定しなかった場合と同じ扱いになる。他エージェントでは不要 |
 | `--config` | `-c` | 設定ファイルのパス |
 | `--trace` | `-t` | トレースモード: 生の入力・パース結果・出力を stderr に出力（ディスクには保存しない） |
 | `--path` | `-p` | `init` 専用: 設定ファイルの作成先（既定は `~/.config/claw-hooks/config.toml`） |
@@ -77,7 +77,9 @@ Claude Code公式フック仕様を使用:
 }
 ```
 
-処理対象のフックイベント: `PreToolUse`、`PostToolUse`、`Stop`、`SubagentStart`、`SubagentStop`。claw-hooks のスコープ外である既知のライフサイクルイベント（`Notification`、`PermissionRequest`、`UserPromptSubmit`、`SessionStart`、`SessionEnd` 等）は判定を返さずパススルーします。
+処理対象のフックイベント: `PreToolUse`、`PreSkillShellCommand`、`PostToolUse`、`Stop`、`SubagentStart`、`SubagentStop`。claw-hooks のスコープ外である既知のライフサイクルイベント（`Notification`、`PermissionRequest`、`UserPromptSubmit`、`SessionStart`、`SessionEnd` 等）は判定を返さずパススルーします。
+
+`PreSkillShellCommand` は、スキルやスラッシュコマンドが読み込み時に埋め込むシェルコマンドの実行前に発火します。`tool_name` と `tool_input.command` は `PreToolUse` と同じ形で、同じフィルターとコマンドフックの判定器で検査します。このイベントで Claude Code が受け付けるのは拒否だけなので、判定器の補足は捨てます。
 
 Claude の `Stop` では `stop_hook_active` が必須です。欠落または型不正なら壊れたペイロードとして扱い、stop hook を実行せずセッションの停止を許可します（`{}` + exit `0`）。読み取れないガードを `false` とみなすと stop hook が実行され、報告対象フックの失敗によって `Stop` が無限に再発火し得るためです。
 
@@ -96,7 +98,7 @@ Claude の `Stop` では `stop_hook_active` が必須です。欠落または型
 | `afterFileEdit` / `afterTabFileEdit` | `file_path` / `filePath` | PostToolUse + Write |
 | `stop` | なし（`loop_count` は存在すれば読む） | Stop |
 
-Shell 以外の `preToolUse` を含む未対応の Cursor イベントは、`{"permission":"allow"}` ではなく空オブジェクト（`{}`）として透過されます。Cursor は複数ソースのフック応答をマージし、優先度の高い `allow` が他フックの `deny` を上書きし得るため、claw-hooks は中身を検査していないイベント（`beforeReadFile`、`beforeMCPExecution`、`beforeTabFileRead`、`sessionStart`、`postToolUse` 等）に対して許可を表明しません。許可したコマンドで `{}` を返すのも同じ理由です。
+Shell 以外の `preToolUse` を含む未対応の Cursor イベントは、`{"permission":"allow"}` ではなく空オブジェクト（`{}`）として透過されます。claw-hooks はこれらのイベント（`beforeReadFile`、`beforeMCPExecution`、`beforeTabFileRead`、`sessionStart`、`postToolUse` 等）の中身を検査していないため、許可を表明する根拠がありません。`sessionStart` のように `permission` フィールドを持たないイベントもあります。許可したコマンドでも `{}` を返し、実行の可否は Cursor 本来の承認フローと他のフックに委ねます。複数のフックが応答したとき、Cursor は最も厳しい判定を採ります（`deny` は `ask` に、`ask` は `allow` に優先します）。
 
 ブロックは stdout の `{"permission":"deny", …}` + exit code `0` で返します。Cursor は exit `0` のときだけ stdout の JSON を解釈するため、exit `2` で終了すると「safe-rm を使ってください」という代替案を運ぶ `user_message` が破棄されてしまいます。Claude Code は異なり、現行仕様では全終了コードで有効な stdout JSON を読みますが、exit `2` のブロック効果は上書きできません。
 
@@ -175,31 +177,41 @@ Codex は許可・ブロック・フェイルクローズドすべてを exit co
 
 ### Grok CLI (`--format grok`)
 
-camelCase スキーマで、`hookEventName` フィールドを明示的に持ちます:
+キーは camelCase で、イベント名は snake_case です。Grok は Claude Code の snake_case のキーも別名として一緒に送ります。そちらのイベント名は PascalCase です。
 
 ```jsonc
 {
-  "hookEventName": "PreToolUse",
+  "hookEventName": "pre_tool_use",
+  "hook_event_name": "PreToolUse",
   "sessionId": "…",
   "cwd": "/path/to/project",
   "workspaceRoot": "/path/to/project",
-  "toolName": "Bash",
+  "toolName": "run_terminal_command",
   "toolInput": { "command": "rm -rf /tmp/test" }
 }
 ```
 
-| hookEventName | `toolInput` の形 | 内部マッピング |
+claw-hooks は、大文字・小文字と区切り文字の違いを無視してイベント名を比べます。`pre_tool_use` と `PreToolUse` は同じイベントとして扱います。
+
+| イベント | ツール | 内部マッピング |
 |---|---|---|
-| `PreToolUse` | `command` | BeforeCommand（Grok がフックにブロックを許す唯一のイベント） |
-| `PreToolUse` | ファイルパス、またはどちらも無し | パススルー allow |
-| `PostToolUse` | `file_path` / `filePath` | AfterFileEdit（拡張子フック） |
-| `PostToolUse` | `command`、またはどちらも無し | パススルー allow |
-| `Stop` | n/a | Stop |
-| `SessionStart` / `SessionEnd` / `UserPromptSubmit` / `PostToolUseFailure` / `PermissionDenied` / `StopFailure` / `Notification` / `PreCompact` / `PostCompact` | n/a | パススルー allow |
+| `PreToolUse` | `toolInput` に `command` を持つすべてのツール（`run_terminal_command`、`monitor`、`Shell` など） | BeforeCommand |
+| `PreToolUse` | それ以外のツール | パススルー allow |
+| `PostToolUse` | 編集ツール: `search_replace`、`hashline_edit`、`write`、`edit`、`StrReplace`、`EditNotebook`、Claude Code の `Write` / `Edit` / `MultiEdit` / `NotebookEdit` | AfterFileEdit（拡張子フック） |
+| `PostToolUse` | `apply_patch` | `toolInput.patch` にあるファイルごとに AfterFileEdit |
+| `PostToolUse` | それ以外のツール | パススルー allow |
+| `reason` が `"end_turn"` の `Stop`、`reason` の無い `Stop` | n/a | Stop |
+| それ以外の `reason` の `Stop`（セッションの終了時） | n/a | パススルー allow |
+| `SubagentStart` / `SubagentStop`（別名 `SubagentEnd`） | n/a | サブエージェントの通知 |
+| 上記以外のイベント | n/a | パススルー allow |
 
-claw-hooks は **`toolName` ではなく `toolInput` の形**で処理を振り分けます。Grok は `Bash` / `Edit` のような Claude のツール名を自前のツール名へマッピングすると明記していますが、マッピング後の名前は公開仕様に列挙されていないため、名前で判定すると想定外の名前のシェル実行ツールがコマンドフィルターを素通りしてしまいます。そこで `command` を持つペイロードはコマンドフィルターへ、`file_path` / `filePath` を持つペイロードは拡張子フックへ回し、それ以外はパススルーします。`toolName` と `toolInput` はどちらも**任意**です。理由は同じで、判定に使わないフィールドを必須化すると無関係なツール呼び出しまで拒否してしまうためです（引数を持たないツールは `toolInput` をキーごと送りません）。Grok では `PreToolUse` が唯一のハードブロック経路なので、ここでの誤 deny は影響が大きくなります。Grok は Claude Code / Cursor のフック設定も読み込むため、snake_case のキー（`hook_event_name`、`session_id`、`tool_name`、`tool_input`）も受理します。
+**コマンドは `toolInput.command` で、編集はツール名で見分けます。** シェルを実行するツールの名前を claw-hooks が知らなくても、`command` があれば検査します。シェルだと分かっているツール（`run_terminal_command`、`Shell`、`Bash`）で `command` を読めないときは、フェイルクローズドで拒否します。一方、編集はファイルパスでは見分けられません。読み取りのツールもパスを送るので、エージェントが読んだだけのファイルをフォーマッターが書き換えてしまいます。編集したファイルのパスは、`file_path`、`filePath`、`path`、`target_notebook`、`notebook_path` のいずれかから読みます。引数の無いツールは `toolInput` を送りませんが、エラーにはしません。
 
-Grok の契約はフェイルオープンです: exit `0` は許可、exit `2` は拒否、それ以外の結末（タイムアウト・クラッシュ・不正な stdout）は失敗として記録されるだけでツール呼び出しは続行されます。そのため claw-hooks はブロック時に deny JSON **と** exit code `2` の両方を返してどちらの解釈でも判定が成立するようにし、フェイルクローズド経路でも exit `1` は使いません。許可時は `allow` 判定ではなく `{}` を返します（公式に文書化された `decision` の値は `deny` のみのため）。
+**コマンドの拒否では、deny の JSON と exit code `2` の両方を返します。** Grok は exit `2` を明示的な拒否として扱い、それ以外の失敗（タイムアウト・クラッシュ・不正な stdout）ではツール呼び出しを続行します。両方を返せば、Grok がどちらを読んでも拒否が成立します。フェイルクローズドの経路で exit `1` を使わないのも同じ理由です。それ以外の応答は Claude Code と同じ形で、exit `0` で返します。`PostToolUse` の lint 出力は `additionalContext`、報告対象の Stop フックの失敗は `Stop` の `decision: "block"` になります。
+
+**`stopHookActive: true` は継続中の停止を表し**、Claude Code と同じように扱います（[継続中の停止](#継続中の停止) を参照）。値が真偽値でないときは、Stop フックを実行せずに停止を許可します。`subagentType` を持つ `Stop` はサブエージェントのものなので、委譲セッションに分類します（`session_scope`）。Grok はセッションの終了時にも `Stop` をもう一度発火しますが、1.5 秒でフックを打ち切り、出力も使いません。自動コミットなどを走らせても途中で切られるだけなので、claw-hooks はここでは Stop フックを実行しません。
+
+Grok は Claude Code の設定ファイルにあるフックも実行し、同じペイロードを渡します。`--format claude` は `hookEventName` でそれを見分け、上の規則で読み取って Claude Code の形式で応答します。Grok はこの形式も受け付けます。
 
 ### Devin (`--format devin`)
 
@@ -210,7 +222,7 @@ Grok の契約はフェイルオープンです: exit `0` は許可、exit `2` �
 ```mermaid
 graph LR
     subgraph コマンド実行前
-        CC1[Claude: PreToolUse + Bash]
+        CC1[Claude: PreToolUse / PreSkillShellCommand + Bash]
         CU1[Cursor: preToolUse Shell / beforeShellExecution]
         WS1[Windsurf: pre_run_command]
         AG1[Antigravity: PreToolUse + run_command]
@@ -233,7 +245,7 @@ graph LR
         WS2[Windsurf: post_write_code]
         AG2[Antigravity: PostToolUse + TargetFile]
         CX2[Codex: PostToolUse + apply_patch]
-        GR2[Grok: PostToolUse + file path]
+        GR2[Grok: PostToolUse + 編集ツール / apply_patch]
         DV2[Devin: PostToolUse + edit / write / apply_patch]
     end
     CH2["🔧 拡張子ごとのコマンド実行<br>その後に * のコマンド（全ファイル）"]
@@ -264,7 +276,7 @@ graph LR
     DV3 --> CH3
 ```
 
-Codex の `PostToolUse` + `Bash` はコマンド出力フィードバックのため、「ファイル保存後」フローには含めません。ファイル書き込みイベントとして扱うのは `apply_patch` のみです。Antigravity CLI は `--event PostToolUse` を指定した hook エントリでのみ「ファイル保存後」グループに入ります（`toolCall.args.TargetFile` から編集対象を復元）。ただし出力は `{}` 固定で診断を返せないため、lint の本文が必要な場合は Stop hooks でプロジェクト全体の lint/typecheck を回してください。Grok CLI は 3 つのグループすべてに登場しますが、ブロックできるのは `PreToolUse` だけです。残り 2 つは Grok が出力を無視する事後フックのため、処理自体は実行されてもフィードバックは返りません。
+Codex の `PostToolUse` + `Bash` はコマンド出力フィードバックのため、「ファイル保存後」フローには含めません。ファイル書き込みイベントとして扱うのは `apply_patch` のみです。Antigravity CLI は `--event PostToolUse` を指定した hook エントリでのみ「ファイル保存後」グループに入ります（`toolCall.args.TargetFile` から編集対象を復元）。ただし出力は `{}` 固定で診断を返せないため、lint の本文が必要な場合は Stop hooks でプロジェクト全体の lint/typecheck を回してください。
 
 ## 入出力リファレンス
 
@@ -273,6 +285,7 @@ Stdin はエージェント固有のフック JSON（イベント別のペイロ
 | エージェント | イベント | 許可 | ブロック / フェイルクローズド |
 |---|---|---|---|
 | Claude Code | PreToolUse | `{}`（判定を返さず、通常の権限フローに委ねる）。コマンドフックが補足を返したときは、判定を付けずに `…additionalContext:"…"` | `…permissionDecision:"deny", permissionDecisionReason:"…"`（exit 0）。パースエラー時は **stderr** にプレーンテキスト、exit 2 |
+| Claude Code | PreSkillShellCommand | `{}` | PreToolUse と同じ。`hookEventName` は `"PreSkillShellCommand"` |
 | Claude Code | PostToolUse | `{}` または `…additionalContext:"…"`（lint フィードバック） | `{"decision":"block","reason":"…"}` |
 | Claude Code | Stop | `{}`。予定した Stop フックの再試行が失敗したときや見送ったときは `{"systemMessage":"…"}`（判定を持たないユーザー向けの警告なので、Claude はそのまま停止する） | `{"decision":"block","reason":"…"}` |
 | Cursor | preToolUse / beforeShellExecution | `{}` | `{"permission":"deny","user_message":"…","agent_message":"…"}`（exit 0 — Cursor は exit 0 のときだけ stdout の JSON を読む） |
@@ -284,16 +297,17 @@ Stdin はエージェント固有のフック JSON（イベント別のペイロ
 | Antigravity | PostToolUse / PreInvocation / PostInvocation | `{}` | `{}`（仕様上ブロックパス無し） |
 | Antigravity | Stop | `{"decision":"stop"}` | `{"decision":"continue","reason":"…"}`（エージェントループへ再投入、`reason` が system message として注入される） |
 | Codex CLI | 任意 | `{}` または `…additionalContext:"…"`。Stop では Claude Code と同じく `{"systemMessage":"…"}` もある | PreToolUse: `…permissionDecision:"deny",…`。PermissionRequest: `…decision:{behavior:"deny",message:"…"}`。PostToolUse / Stop: `{"decision":"block","reason":"…"}` |
-| Grok CLI | PreToolUse | `{}` | `{"decision":"deny","reason":"…"}` **と** exit 2 |
-| Grok CLI | PostToolUse / Stop / その他のイベント | `{}` | `{}`（事後フックの stdout は無視されるためブロック不可） |
+| Grok CLI | PreToolUse | `{}`。コマンドフックが補足を返したときは `…additionalContext:"…"` | `{"decision":"deny","reason":"…"}` **と** exit 2 |
+| Grok CLI | PostToolUse | `{}` または `…additionalContext:"…"`（lint フィードバック） | `{"decision":"block","reason":"…"}` |
+| Grok CLI | Stop | `{}`。Claude Code と同じく `{"systemMessage":"…"}` もある | `{"decision":"block","reason":"…"}` |
 | Devin | PreToolUse / PermissionRequest / Stop | `{}` | `{"decision":"block","reason":"…"}` |
 | Devin | PostToolUse | `{}` または `…additionalContext:"…"` | `{"decision":"block","reason":"…"}` |
 
-`additionalContext` は、Claude と Codex の `PostToolUse` には lint フィードバックを、Claude と Codex の `PreToolUse` にはコマンドフックの補足を送るチャネルです。Antigravity には `additionalContext` チャネルが無いため、Stop の `"decision":"continue"` で lint フィードバックを送ります。Grok CLI の事後フックには送る手段自体が無く、ツールは実行されても出力はトランスクリプトに残りません。
+`additionalContext` は、`PostToolUse`（Claude Code・Codex CLI・Grok CLI・Devin）では lint フィードバックを、`PreToolUse`（Claude Code・Codex CLI・Grok CLI）ではコマンドフックの補足を送るチャネルです。Windsurf にはこのフィールドが無いため、`post_write_code` の指摘は exit 2 + stderr で返します。Antigravity にも `additionalContext` チャネルが無いため、Stop の `"decision":"continue"` で lint フィードバックを送ります。
 
-`systemMessage` を返すのは、Claude Code と Codex CLI の許可した `Stop` だけで、`decision` と一緒に返すことはありません。これはユーザーに見せる警告で、判定ではありません。何も承認せず、エージェントに作業を続けさせることもないため、claw-hooks は予定した Stop フックの再試行が失敗したこと、または見送ったことをユーザーに知らせるのに使います（[継続中の停止](#継続中の停止) を参照）。宛先をユーザーにしているのは、停止しようとしているエージェントにメッセージを送っても、作業の続行を求めることにしかならないためです。
+`systemMessage` を返すのは、Claude Code・Codex CLI・Grok CLI の許可した `Stop` だけで、`decision` と一緒に返すことはありません。これはユーザーに見せる警告で、判定ではありません。何も承認せず、エージェントに作業を続けさせることもないため、claw-hooks は予定した Stop フックの再試行が失敗したこと、または見送ったことをユーザーに知らせるのに使います（[継続中の停止](#継続中の停止) を参照）。宛先をユーザーにしているのは、停止しようとしているエージェントにメッセージを送っても、作業の続行を求めることにしかならないためです。
 
-claw-hooks は Claude Code / Cursor / Grok CLI に対して `allow` 判定を返しません。`{}` + exit `0`（Claude Code と Codex CLI の `Stop` では `{"systemMessage":"…"}` の場合もあります）は「claw-hooks としては異議なし」を意味し、実際の可否はエージェント本来の権限プロンプト・権限ルールが決めます。Antigravity のイベントスキーマは明示的な判定が必須で、安全な `PreToolUse` は `"allow"`、停止を許可する Stop は再投入しない値 `"stop"` を返します。
+claw-hooks は Claude Code / Cursor / Grok CLI に対して `allow` 判定を返しません。`{}` + exit `0`（Claude Code・Codex CLI・Grok CLI の `Stop` では `{"systemMessage":"…"}` の場合もあります）は「claw-hooks としては異議なし」を意味し、実際の可否はエージェント本来の権限プロンプト・権限ルールが決めます。Antigravity のイベントスキーマは明示的な判定が必須で、安全な `PreToolUse` は `"allow"`、停止を許可する Stop は再投入しない値 `"stop"` を返します。
 
 ### 継続中の停止
 
@@ -303,10 +317,10 @@ claw-hooks は Claude Code / Cursor / Grok CLI に対して `allow` 判定を返
 |---|---|---|---|
 | Claude Code | `stop_hook_active: true` | する（`session_id` があるとき） | ユーザーに `systemMessage` で表示 |
 | Codex CLI | `stop_hook_active: true` | する（`session_id` があるとき） | ユーザーに `systemMessage` で表示 |
+| Grok CLI | `stopHookActive: true` | する（`sessionId` があるとき） | ユーザーに `systemMessage` で表示 |
 | Cursor | `loop_count` が `1`（`2` 以上は常にスキップ） | する（`conversation_id` があるとき） | デバッグログのみ |
 | Windsurf | 知らせてこない | しない | — |
 | Antigravity CLI | 知らせてこない | しない | — |
-| Grok CLI | 知らせてこない | しない | — |
 | Devin | `stop_hook_active: true` | しない | — |
 
 再試行を予定するのはメインセッションだけです。また、これらより先に、claw-hooks が自分の Stop フックのプロセスに設定する環境変数 `CLAW_HOOKS_STOP_ACTIVE` を見て、設定されていれば Stop フックをすべてスキップします。エージェントを動かす Stop フックがあっても、再試行かどうかにかかわらず、Stop フックがもう一巡することはありません。
@@ -320,20 +334,20 @@ claw-hooks は Claude Code / Cursor / Grok CLI に対して `allow` 判定を返
 | Windsurf | `0` | `2`（BeforeCommand は stderr にプレーンテキストを書き込み、AfterFileEdit も同じ経路で lint 診断をブロックせずに伝え、Stop は `0` のまま） | `2`（`pre_run_command` のみ。事後フックは `{}` + `0`） |
 | Antigravity CLI | `0`（stdout JSON で判定） | `0`（stdout JSON で判定） | `0` + イベント固有の deny JSON |
 | Codex CLI | `0`（stdout JSON で判定） | `0`（stdout JSON で判定） | `0` + イベント固有の deny/block JSON（非ゼロはフックインフラ失敗扱いで判定が無視される） |
-| Grok CLI | `0` | `2` + stdout の deny JSON（PreToolUse のみ。他のイベントは `0`） | `2`（`1` は使わない — Grok は `2` 以外をすべてフェイルオープン扱いにするため） |
+| Grok CLI | `0` | `PreToolUse` は `2` + stdout の deny JSON。他のイベントは `0`（stdout JSON で判定） | `2`（`1` は使わない — Grok は `2` 以外をすべてフェイルオープン扱いにするため） |
 | Devin | `0` | `0` (block JSON) | `2` + block JSON |
 
 「フェイルクローズドのパースエラー」列が当てはまるのは実行前ゲートだけです。それ以外のイベント（Stop 系、保存後フック、claw-hooks がパススルーするライフサイクル系）は、上記の拒否ではなく中立の `{}` + exit `0` を返します（次節を参照）。
 
 ### フェイルクローズド動作
 
-**実行前ゲートはフェイルクローズドです。** ペイロードをパースできない、stdin が空または上限超過、claw-hooks が実際に読むフィールドが欠けている、といった場合、コマンドブロック系イベント（`PreToolUse`、`beforeShellExecution`、`pre_run_command`、`PermissionRequest`）はエージェント固有の拒否応答を返します。フックが壊れても、それが黙認（許可）に化けることはありません。
+**実行前ゲートはフェイルクローズドです。** ペイロードをパースできない、stdin が空または上限超過、claw-hooks が実際に読むフィールドが欠けている、といった場合、コマンドブロック系イベント（`PreToolUse`、`PreSkillShellCommand`、`beforeShellExecution`、`pre_run_command`、`PermissionRequest`）はエージェント固有の拒否応答を返します。フックが壊れても、それが黙認（許可）に化けることはありません。
 
 **設定の破損時も、保護を無効化せず拒否します。** TOML 設定の読み込み・検証に失敗した場合も同じ拒否応答を返し、診断は stderr に出して `claw-hooks check` の実行を案内します。exit `1` + stdout 空では終了しません（Codex CLI / Antigravity CLI はこれを「フック失敗＝判定を無視」と解釈するため、そうすると `config.toml` のタイポ 1 つでコマンドブロックが丸ごと無効になります）。ロギングはセキュリティ制御ではなく診断機能なので、ログの初期化に失敗しても警告を出すだけでログ無しのまま処理を続行します。
 
-**Stop 系イベントは逆に許可します。** Stop イベントにおける「ブロック」は拒否ではなく *停止せずに新しいプロンプトを渡す* 指示です（Claude Code / Codex CLI は `decision:"block"`、Antigravity CLI は `decision:"continue"`、Cursor の `followup_message` は次のユーザーメッセージとして自動送信される）。壊れたペイロードや設定エラーに対してこれを返すと、失敗 → 継続 → `Stop` 再発火 → 同じ失敗、という自己維持ループになります。ループ防止層（`stop_hook_active` / `loop_count` / `CLAW_HOOKS_STOP_ACTIVE`）はいずれもパース成功後にしか働かないため、この循環を断てません。Stop は危険操作の実行前ゲートではないので、イベント固有の停止許可 + exit `0`（Antigravity は `{"decision":"stop"}`、他エージェントは `{}`）を返します。これは新しい副作用を発生させず、自動継続による追加のツール実行を避けます。
+**Stop 系イベントは逆に許可します。** Stop イベントにおける「ブロック」は拒否ではなく *停止せずに新しいプロンプトを渡す* 指示です（Claude Code / Codex CLI / Grok CLI / Devin は `decision:"block"`、Antigravity CLI は `decision:"continue"`、Cursor の `followup_message` は次のユーザーメッセージとして自動送信される）。壊れたペイロードや設定エラーに対してこれを返すと、失敗 → 継続 → `Stop` 再発火 → 同じ失敗、という自己維持ループになります。ループ防止層（`stop_hook_active` / `stopHookActive` / `loop_count` / `CLAW_HOOKS_STOP_ACTIVE`）はいずれもパース成功後にしか働かないため、この循環を断てません。Stop は危険操作の実行前ゲートではないので、イベント固有の停止許可 + exit `0`（Antigravity は `{"decision":"stop"}`、他エージェントは `{}`）を返します。これは新しい副作用を発生させず、自動継続による追加のツール実行を避けます。
 
-**claw-hooks が中身を見ないイベントも許可します。** 検査していないイベントを拒否しても安全性は 1 ミリも上がらず、害だけが残ります。`UserPromptSubmit` の拒否は**ユーザーのプロンプト自体を消去**し、Codex の `PostToolUse` の拒否は**実際のツール出力をフックのメッセージで置き換え**ます。Cursor の `beforeReadFile` はファイル全文を入力に含むため、大きなファイルでは容易に stdin の 4 MiB 上限を超え、ファイル読み取りに何の意見も持たない claw-hooks がその読み取りを止めてしまいます。Windsurf の事後フックと Grok の `PreToolUse` 以外のイベントはそもそもブロック不可なので、拒否は無用なエラーを注入するだけです。これらはすべて `{}` + exit `0` を返します。
+**claw-hooks が中身を見ないイベントも許可します。** 検査していないイベントを拒否しても安全性は上がらず、害だけが残ります。`UserPromptSubmit` の拒否は**ユーザーのプロンプト自体を退け**、Codex の `PostToolUse` の拒否は**実際のツール出力をフックのメッセージで置き換え**ます。Cursor の `beforeReadFile` はファイル全文を入力に含むため、大きなファイルでは容易に stdin の 4 MiB 上限を超え、ファイル読み取りに何の意見も持たない claw-hooks がその読み取りを止めてしまいます。Windsurf の事後フックはそもそもブロック不可なので、拒否は無用なエラーを注入するだけです。これらはすべて `{}` + exit `0` を返します。
 
 **イベントを特定できないペイロードはブロックを維持します。** 上記の判断はイベント名を基準にしています。ペイロードの破損が激しくイベント名すら復元できない場合は拒否応答に倒すため、切り詰められた / 上限を超えた `PreToolUse` はブロックされます。
 
@@ -345,7 +359,7 @@ claw-hooks は Claude Code / Cursor / Grok CLI に対して `allow` 判定を返
 
 ### 判定器が走る場面
 
-判定器が走るのは、シェルツール（`Bash` / `PowerShell`）の呼び出しのうち、[イベントマッピング](#イベントマッピング) の「コマンド実行前」グループのイベントと、Codex CLI の `PermissionRequest` だけです。組み込みの `rm` / `kill` / `dd` フィルターとカスタムフィルターの後に走るので、それらが拒否したコマンドは判定器に届きません。
+判定器が走るのは、シェルツール（`Bash` / `PowerShell`）の呼び出しのうち、[イベントマッピング](#イベントマッピング) の「コマンド実行前」グループのイベントと、`PermissionRequest`（Codex CLI と Devin）だけです。組み込みの `rm` / `kill` / `dd` フィルターとカスタムフィルターの後に走るので、それらが拒否したコマンドは判定器に届きません。
 
 呼び出しはコマンド内の出現順に調べ、同じ呼び出しに複数のフックが一致したときは設定の順に走らせます。同じフックに同じ入力を渡す判定は 1 回しか走らせません。最初に拒否が出た時点で打ち切り、残りの判定器は走らせず、それまでに集めた補足も捨てます。
 
@@ -377,13 +391,13 @@ claw-hooks は判定器の stdin に 1 行の JSON を書き込んでから閉�
 | フィールド | 意味 |
 |---|---|
 | `version` | 常に `1` |
-| `agent` | イベントを送ったエージェント。`claude-code`、`codex`、`cursor`、`windsurf`、`antigravity`、`grok` のいずれか |
-| `event` | claw-hooks 側でそろえたイベント名。各エージェントのコマンド実行前のイベント（Cursor の `beforeShellExecution` や Windsurf の `pre_run_command` も含む）は `PreToolUse`、Codex CLI の `PermissionRequest` は `PermissionRequest` |
+| `agent` | イベントを送ったエージェント。`claude-code`、`codex`、`cursor`、`windsurf`、`antigravity`、`grok`、`devin` のいずれか。`--format` の値で決まるので、Claude Code の設定経由で届いた Grok のイベントは `claude-code` になる |
+| `event` | claw-hooks 側でそろえたイベント名。各エージェントのコマンド実行前のイベント（Cursor の `beforeShellExecution`、Windsurf の `pre_run_command`、Claude Code の `PreSkillShellCommand` も含む）は `PreToolUse`、Codex CLI と Devin の `PermissionRequest` は `PermissionRequest` |
 | `tool_name` | `Bash` または `PowerShell` |
 | `session_id` | エージェントのセッション ID。無ければ `null` |
 | `cwd` | エージェントが報告した、コマンドを実行するディレクトリ。報告が無ければ claw-hooks 自身の作業ディレクトリ、それも取得できなければ `null` |
 | `analysis` | `complete` または `uncertain`（後述） |
-| `context_delivery` | exit `0` の stdout がエージェントへ届くかどうか。Claude Code と Codex CLI の `PreToolUse` では `true`、それ以外では `false`。判定器は、捨てられるだけの補足を作らずに済ませるのに使える |
+| `context_delivery` | exit `0` の stdout がエージェントへ届くかどうか。Claude Code・Codex CLI・Grok CLI の `PreToolUse` では `true`、それ以外（`PreSkillShellCommand` を含む）では `false`。判定器は、捨てられるだけの補足を作らずに済ませるのに使える |
 | `argv` | 呼び出しを構成する語。先頭がプログラム名で、各要素は `value`・`static`・`cardinality` を持つ |
 | `stdin` | 呼び出しが標準入力から読むもの（後述） |
 
@@ -419,9 +433,10 @@ Codex CLI で `PreToolUse` と `PermissionRequest` の両方を登録してい�
 
 | エージェント | exit `0` の補足 |
 |---|---|
-| Claude Code | `PreToolUse`: `{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"…"}}`。`permissionDecision` を付けないので、通常の権限フローはそのまま働く |
+| Claude Code | `PreToolUse`: `{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"…"}}`。`permissionDecision` を付けないので、通常の権限フローはそのまま働く。`PreSkillShellCommand`: 捨てて `{}` を返す |
 | Codex CLI | `PreToolUse`: 同じ形。`PermissionRequest`: 捨てて `{}` を返す |
-| Cursor、Windsurf、Antigravity CLI、Grok CLI | 捨てて、通常の許可応答を返す |
+| Grok CLI | `PreToolUse`: 同じ形 |
+| Cursor、Windsurf、Antigravity CLI、Devin | 捨てて、通常の許可応答を返す |
 
 拒否はどのエージェントでも効き、組み込みフィルターと同じ拒否応答を使います（[入出力リファレンス](#入出力リファレンス) を参照）。補足を返すのは、どの判定器もコマンドを拒否しなかったときだけです。
 

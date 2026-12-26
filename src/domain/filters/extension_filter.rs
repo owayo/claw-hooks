@@ -13,7 +13,7 @@ use crate::config::{ExtensionHookCommand, HookCondition};
 use crate::domain::command::{
     configure_process_group, display_label, run_with_timeout, spawn_serialized,
 };
-use crate::domain::normalize::normalize_lint_output;
+use crate::domain::normalize::{join_tool_outputs, normalize_lint_output};
 use crate::domain::state_store::{MarkOutcome, StateStore};
 use crate::domain::{AgentProfile, Decision, FileOperationInput, HookEvent, HookInput, ToolInput};
 
@@ -254,6 +254,8 @@ pub struct ExtensionHookFilter {
     catch_all: Vec<ExtensionHookCommand>,
     nano_buddy: bool,
     timeout_secs: u64,
+    /// 追加コンテキストの最大長（文字数。0 = 無制限）。複数のコマンドの出力で分け合う
+    output_max_length: usize,
     /// 呼び出し元エージェント（通知の記録のキーの名前空間に使う。セッション ID は
     /// エージェントごとの採番なので、別のエージェントの同じ ID と取り違えないため）
     agent: AgentProfile,
@@ -285,9 +287,16 @@ impl ExtensionHookFilter {
             catch_all,
             nano_buddy,
             timeout_secs,
+            output_max_length: 0,
             agent: AgentProfile::default(),
             store: StateStore::disabled(),
         }
+    }
+
+    /// エージェントへ返す文面の最大長（文字数。0 = 無制限）を設定する。
+    pub fn with_output_max_length(mut self, output_max_length: usize) -> Self {
+        self.output_max_length = output_max_length;
+        self
     }
 
     /// 呼び出し元エージェントと状態の置き場所を設定する。
@@ -567,7 +576,7 @@ impl ExtensionHookFilter {
     }
 
     /// 1 つのファイルに当てるすべてのコマンドを実行し、出力を収集する。
-    /// 警告/エラーを出力したすべてのコマンドの結合出力を返す。
+    /// 警告/エラーを出したコマンドの出力を、`[ラベル] ` を付けてコマンドごとに返す。
     /// 起動・待機に失敗したコマンドの知らせは、出力ではなく `run.notices` に積む。
     ///
     /// 条件付きのコマンドは、動かす直前に条件を評価し、満たさなければそのコマンドだけを
@@ -579,17 +588,16 @@ impl ExtensionHookFilter {
         file_path: &str,
         run: &mut RunContext<'_>,
         before_first_start: impl FnOnce(),
-    ) -> (bool, Option<String>) {
+    ) -> Vec<String> {
         // パスの検証はファイル単位で先に 1 回行い、落ちたらどのコマンドも起動しない。
         // コマンドごとの検証に任せると、同じ理由の `[ERROR]` がコマンドの数だけ並ぶ
         // （`"*"` はすべてのファイルに当たるので、1 ファイルあたりのコマンドが増える）。
         if let Err(e) = Self::validate_file_path(file_path) {
             warn!("❌ Extension hooks skipped for this file: {}", e);
-            return (false, Some(format!("[ERROR] {}", e)));
+            return vec![format!("[ERROR] {}", e)];
         }
 
         let mut before_first_start = Some(before_first_start);
-        let mut all_success = true;
         let mut outputs: Vec<String> = Vec::new();
 
         for entry in commands {
@@ -602,16 +610,13 @@ impl ExtensionHookFilter {
             }
             match self.execute_command(&entry.command, file_path) {
                 Ok(result) => {
-                    if !result.success {
-                        all_success = false;
-                        // 終了コードだけで失敗したコマンドも、エージェントが認識できるようにする。
-                        if result.output.is_empty() {
-                            outputs.push(format!(
-                                "[{}] command failed without output",
-                                result.display_label
-                            ));
-                            continue;
-                        }
+                    // 終了コードだけで失敗したコマンドも、エージェントが認識できるようにする。
+                    if !result.success && result.output.is_empty() {
+                        outputs.push(format!(
+                            "[{}] command failed without output",
+                            result.display_label
+                        ));
+                        continue;
                     }
                     // 成功時の no-op 完了メッセージ（`1 file already formatted` /
                     // `All checks passed!` 等）は編集のたびに毎回出る定型通知で、
@@ -640,7 +645,6 @@ impl ExtensionHookFilter {
                     }
                 }
                 Err(failure) => {
-                    all_success = false;
                     failure.log();
                     if let Some(notice) = self.failure_message(&failure, run) {
                         run.notices.push(notice);
@@ -649,13 +653,7 @@ impl ExtensionHookFilter {
             }
         }
 
-        let combined = if outputs.is_empty() {
-            None
-        } else {
-            Some(outputs.join("\n"))
-        };
-
-        (all_success, combined)
+        outputs
     }
 
     /// コマンドの実行条件を評価し、動かしてよいかを返す。条件が無ければ常に動かす。
@@ -812,23 +810,24 @@ impl Filter for ExtensionHookFilter {
             // コマンドを実行して出力を収集。
             // NanoBuddy 通知は、このファイルで実際に動かすコマンドがあるときだけ、
             // フックコマンドより先に到達するよう最初の起動の直前に送る
-            let (_all_success, output) =
-                self.execute_commands(&commands, &file_input.file_path, &mut run, || {
-                    self.notify_nano_buddy(&file_input.file_path)
-                });
-
-            if let Some(ctx) = output {
-                outputs.push(ctx);
-            }
+            outputs.extend(self.execute_commands(
+                &commands,
+                &file_input.file_path,
+                &mut run,
+                || self.notify_nano_buddy(&file_input.file_path),
+            ));
         }
 
         // 出力がある場合は追加コンテキスト付きの Allow を返す
         // lint 警告/エラーをエージェントに渡す（Claude Code のみ）
         // コマンドを動かせなかった知らせは先頭に、正規化せずに置く（切り詰めで消えないように。
-        // `RunContext::notices` 参照）。コマンドの出力はトークン効率のため正規化する
-        // （ANSI 除去、空行圧縮）
+        // `RunContext::notices` 参照）。コマンドの出力はトークン効率のため正規化し
+        // （ANSI 除去、空行圧縮）、知らせの後に残る長さをコマンドどうしで分け合う
         let mut sections = run.notices;
-        let output = normalize_lint_output(&outputs.join("\n"));
+        let used: usize = sections.iter().map(|s| s.chars().count() + 1).sum();
+        let budget =
+            (self.output_max_length > 0).then(|| self.output_max_length.saturating_sub(used));
+        let output = join_tool_outputs(&outputs, "\n", budget);
         if !output.is_empty() {
             sections.push(output);
         }
@@ -2266,6 +2265,61 @@ mod tests {
             "{context}"
         );
         assert!(context.contains("[sh] finding-1\n"), "出力も続けて返す");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_long_output_does_not_hide_following_command_output() {
+        // formatter の長い差分が上限を使い切ると、続く linter の指摘が届かない。
+        // 収まらないときは、コマンドごとに切り詰めて両方を返す。
+        let filter = create_filter_with_state(
+            vec![
+                "sh -c 'seq 1 500 | sed s/^/format-/' {file}",
+                "sh -c 'echo lint: undefined name' {file}",
+                "sh -c 'seq 1 500 | sed s/^/check-/' {file}",
+            ],
+            StateStore::disabled(),
+        )
+        .with_output_max_length(1000);
+
+        let context = context_of(filter.execute(&after_file_edit("/tmp/a.txt")));
+
+        assert!(context.chars().count() <= 1000, "{context}");
+        assert!(
+            context.starts_with("[sh] format-1\nformat-2\n"),
+            "{context}"
+        );
+        // 短い出力は全文が残り、長い出力はそれぞれ切り詰めた印を付ける
+        assert!(
+            context
+                .contains("\n... (truncated)\n[sh] lint: undefined name\n[sh] check-1\ncheck-2\n"),
+            "{context}"
+        );
+        assert!(context.ends_with("\n... (truncated)"), "{context}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_output_limit_counts_start_failure_notices() {
+        // 動かせなかったコマンドの知らせは全文を残し、残りの長さをコマンドの出力に使う。
+        let filter = create_filter_with_state(
+            vec![
+                "sh -c 'seq 1 500 | sed s/^/format-/' {file}".to_string(),
+                format!("{MISSING_TOOL} run {{file}}"),
+            ],
+            StateStore::disabled(),
+        )
+        .with_output_max_length(600);
+
+        let context = context_of(filter.execute(&after_file_edit("/tmp/a.txt")));
+
+        let notice = missing_tool_notice();
+        assert_eq!(context.chars().count(), 600, "{context}");
+        assert!(
+            context.starts_with(&format!("{notice}\n[sh] format-1\n")),
+            "{context}"
+        );
+        assert!(context.ends_with("\n... (truncated)"), "{context}");
     }
 
     #[cfg(unix)]

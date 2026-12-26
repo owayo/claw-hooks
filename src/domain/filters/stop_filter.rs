@@ -70,6 +70,8 @@ pub struct StopHookFilter {
     hooks: Vec<StopHook>,
     nano_buddy: bool,
     timeout_secs: u64,
+    /// Block の文面の最大長（文字数。0 = 無制限）。失敗した複数のフックの出力で分け合う
+    output_max_length: usize,
     /// 呼び出し元エージェントの性質（再試行を予定できるか・記録のキーの名前空間）
     agent: AgentProfile,
     /// 失敗した stage の再試行の予定を次の停止へ引き継ぐ記録の置き場所
@@ -85,9 +87,16 @@ impl StopHookFilter {
             hooks,
             nano_buddy,
             timeout_secs,
+            output_max_length: 0,
             agent: AgentProfile::default(),
             store: StateStore::disabled(),
         }
+    }
+
+    /// エージェントへ返す文面の最大長（文字数。0 = 無制限）を設定する。
+    pub fn with_output_max_length(mut self, output_max_length: usize) -> Self {
+        self.output_max_length = output_max_length;
+        self
     }
 
     /// 呼び出し元エージェントと状態の置き場所を設定する。
@@ -348,7 +357,7 @@ impl StopHookFilter {
             Decision::allow()
         } else {
             Decision::Block {
-                message: first_stop_block_message(&run, retry_scheduled),
+                message: first_stop_block_message(&run, retry_scheduled, self.output_max_length),
             }
         }
     }
@@ -914,9 +923,11 @@ fn format_stage_groups(groups: &[(u8, Vec<String>)]) -> String {
 /// 初回の停止で返す Block の文面を組み立てる。
 ///
 /// 先頭に要約（失敗した stage とラベル、実行しなかった stage、再試行の予定）、空行、
-/// 従来の失敗の詳細の順に並べる。Block の文面はアダプターで先頭から切り詰められる
+/// 失敗の詳細の順に並べる。Block の文面はアダプターで先頭から切り詰められる
 /// （既定 1000 文字）ため、長い lint の出力に押し出されないよう要約を必ず先頭に置く。
-fn first_stop_block_message(run: &StopRun, retry_scheduled: bool) -> String {
+/// 要約の後に残る長さは、失敗したフックの出力で分け合う（`join_tool_outputs`）。
+/// `max_length` が 0 なら切り詰めない。
+fn first_stop_block_message(run: &StopRun, retry_scheduled: bool, max_length: usize) -> String {
     let failed = group_by_stage(
         run.failures
             .iter()
@@ -942,12 +953,14 @@ fn first_stop_block_message(run: &StopRun, retry_scheduled: bool) -> String {
             ));
         }
     }
-    let details: Vec<&str> = run
+    let summary = summary.join("\n") + "\n\n";
+    let details: Vec<String> = run
         .failures
         .iter()
-        .map(|failure| failure.reason.as_str())
+        .map(|failure| failure.reason.clone())
         .collect();
-    format!("{}\n\n{}", summary.join("\n"), details.join("\n\n"))
+    let budget = (max_length > 0).then(|| max_length.saturating_sub(summary.chars().count()));
+    summary + &crate::domain::join_tool_outputs(&details, "\n\n", budget)
 }
 
 /// 再試行が後続を止める失敗で終わったときの、ユーザー向け通知を組み立てる。
@@ -3692,7 +3705,7 @@ mod tests {
             }),
         };
         assert_eq!(
-            first_stop_block_message(&run, true),
+            first_stop_block_message(&run, true, 0),
             "Stop hooks failed: stage 1 [astro-sight, noslop].\n\
              Not run because a stage 1 hook failed: stage 3 [cargo]; stage 5 [git-sc].\n\
              One retry is scheduled: at the next stop, the reported hooks up to stage 1 run \
@@ -3704,7 +3717,7 @@ mod tests {
         );
         // 再試行を予定できなければ 3 行目は出さない
         assert!(
-            first_stop_block_message(&run, false)
+            first_stop_block_message(&run, false, 0)
                 .starts_with("Stop hooks failed: stage 1 [astro-sight, noslop].\nNot run because a stage 1 hook failed: stage 3 [cargo]; stage 5 [git-sc].\n\nStop hook failed: astro-sight\n")
         );
     }
@@ -3720,10 +3733,69 @@ mod tests {
             }),
         };
         assert_eq!(
-            first_stop_block_message(&run, false),
+            first_stop_block_message(&run, false, 0),
             "Stop hooks failed: stage 3 [noslop]; stage 5 [cargo].\n\n\
              Stop hook failed: noslop\noutput of noslop\n\n\
              Stop hook failed: cargo\noutput of cargo"
+        );
+    }
+
+    #[test]
+    fn test_first_stop_block_message_shares_limit_between_failed_hooks() {
+        // 先に並んだフックの長い出力（解析結果の JSON 等）が上限を使い切って、後ろのフックの
+        // 指摘が 1 文字も届かない、ということが無いようにする。
+        let mut review = failure(1, "review", true);
+        review.reason = format!(
+            "Stop hook failed: review\n{{\"impact\":\"{}\"}}",
+            "x".repeat(5000)
+        );
+        let mut prose = failure(1, "prose", true);
+        prose.reason = format!(
+            "Stop hook failed: prose\nL42: 指摘\n{}",
+            "本文。".repeat(1000)
+        );
+        let run = StopRun {
+            failures: vec![review, prose],
+            stopped: Some(GateStop {
+                stage: 1,
+                not_run: vec![(5, vec!["git-sc".to_string()])],
+            }),
+        };
+
+        let message = first_stop_block_message(&run, true, 1000);
+
+        assert!(message.chars().count() <= 1000, "{message}");
+        // アダプターが同じ上限でもう一度正規化・切り詰めても、文面は変わらない。
+        assert_eq!(
+            crate::domain::truncate_output(&crate::domain::normalize_lint_output(&message), 1000),
+            message
+        );
+        let (summary, details) = message.split_once("\n\n").unwrap();
+        assert_eq!(summary.lines().count(), 3, "要約は全文が残る: {summary}");
+        let sections: Vec<&str> = details.split("\n\n").collect();
+        assert_eq!(sections.len(), 2, "{details}");
+        assert!(sections[0].starts_with("Stop hook failed: review\n{\"impact\":\"xxx"));
+        assert!(sections[1].starts_with("Stop hook failed: prose\nL42: 指摘\n本文"));
+        for section in &sections {
+            assert!(section.ends_with("\n... (truncated)"), "{section}");
+        }
+        let lengths: Vec<usize> = sections.iter().map(|s| s.chars().count()).collect();
+        assert!(
+            lengths[0].abs_diff(lengths[1]) <= 1,
+            "等分する: {lengths:?}"
+        );
+    }
+
+    #[test]
+    fn test_first_stop_block_message_with_summary_longer_than_limit() {
+        // 要約だけで上限を使い切るときは、詳細を足さない（0 = 無制限と取り違えない）。
+        let run = StopRun {
+            failures: vec![failure(1, "review", true), failure(1, "prose", true)],
+            stopped: None,
+        };
+        assert_eq!(
+            first_stop_block_message(&run, false, 10).trim_end(),
+            "Stop hooks failed: stage 1 [review, prose]."
         );
     }
 

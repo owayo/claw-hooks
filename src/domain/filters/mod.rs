@@ -27,6 +27,12 @@ pub(crate) mod priority {
     pub(crate) const STOP: u32 = 100;
 }
 
+/// 長すぎる・入れ子が深すぎるなどで最後まで調べられないコマンドを拒否するときの文言。
+///
+/// 見落としたコマンドがあるかもしれないので、組み込みとカスタムのフィルターは拒否に倒す。
+/// 規則ごとの文言を返すと、書いた覚えのない `rm` などを疑わせることになる。
+const UNINSPECTABLE_COMMAND_MESSAGE: &str = "🚫 Command blocked for safety: it is too long or too deeply nested to inspect. Split it into smaller commands.";
+
 pub mod builtin_filter;
 mod chain;
 mod command_hook_filter;
@@ -41,7 +47,7 @@ mod subagent_filter;
 
 pub use chain::FilterChain;
 pub use command_hook_filter::CommandHookFilter;
-pub use custom_filter::CustomCommandFilter;
+pub use custom_filter::{CustomCommandFilter, CustomCommandFilters};
 pub use dd_filter::new_dd_filter;
 pub use extension_filter::ExtensionHookFilter;
 pub use filter_trait::Filter;

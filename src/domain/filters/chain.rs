@@ -1,7 +1,5 @@
 //! フィルターチェーンの実装。
 
-use tracing::warn;
-
 use crate::config::Config;
 use crate::domain::AgentProfile;
 use crate::domain::Decision;
@@ -9,7 +7,7 @@ use crate::domain::HookInput;
 use crate::domain::state_store::StateStore;
 
 use super::{
-    CommandHookFilter, CustomCommandFilter, ExtensionHookFilter, Filter, StopHookFilter,
+    CommandHookFilter, CustomCommandFilters, ExtensionHookFilter, Filter, StopHookFilter,
     SubagentFilter, new_dd_filter, new_kill_filter, new_rm_filter,
 };
 
@@ -49,39 +47,8 @@ impl FilterChain {
         )));
 
         // カスタムフィルターを追加
-        for custom in &config.custom_filters {
-            // 正規表現のコンパイルに失敗したカスタムフィルターはスキップする。
-            // 設定はユーザー由来のためエラー（パターンを含み得る）もログに残す。
-            let filter: Box<dyn Filter> = if custom.args.is_empty() {
-                // 正規表現モード: commandを正規表現パターンとして扱う
-                match CustomCommandFilter::new(&custom.command, custom.message.clone()) {
-                    Ok(f) => Box::new(f),
-                    Err(e) => {
-                        warn!(
-                            "⚠️ 無効なカスタムフィルター（正規表現モード）をスキップしました: command={:?}, error={}",
-                            custom.command, e
-                        );
-                        continue;
-                    }
-                }
-            } else {
-                // Argsモード: 正規表現コマンド名 + 引数マッチング
-                match CustomCommandFilter::with_args(
-                    &custom.command,
-                    custom.args.clone(),
-                    custom.message.clone(),
-                ) {
-                    Ok(f) => Box::new(f),
-                    Err(e) => {
-                        warn!(
-                            "⚠️ 無効なカスタムフィルター（Argsモード）をスキップしました: command={:?}, error={}",
-                            custom.command, e
-                        );
-                        continue;
-                    }
-                }
-            };
-            filters.push(filter);
+        if !config.custom_filters.is_empty() {
+            filters.push(Box::new(CustomCommandFilters::new(&config.custom_filters)));
         }
 
         // command hooks のフィルターを追加。hook_timeout は渡さない（判定器の時間は各 hook の
@@ -105,6 +72,7 @@ impl FilterChain {
                     nano_buddy,
                     config.hook_timeout,
                 )
+                .with_output_max_length(config.output_max_length)
                 .with_state(agent, StateStore::for_user()),
             ));
         }
@@ -115,6 +83,7 @@ impl FilterChain {
             let nano_buddy = cfg!(target_os = "macos") && config.nano_buddy;
             filters.push(Box::new(
                 StopHookFilter::new(config.stop_hooks.clone(), nano_buddy, config.hook_timeout)
+                    .with_output_max_length(config.output_max_length)
                     .with_state(agent, StateStore::for_user()),
             ));
         }

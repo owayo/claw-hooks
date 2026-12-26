@@ -31,7 +31,8 @@ debug = false
 # hook_timeout = 60
 
 # Output max length in characters (default: 1000, 0 = unlimited)
-# Prevents AI agent context window overflow from large lint/typecheck output
+# Prevents AI agent context window overflow from large lint/typecheck output.
+# Commands that report at the same time share this limit, so none hides the others.
 # output_max_length = 1000
 
 # Custom command filters (regex supported)
@@ -110,7 +111,7 @@ message = "Ask the user to run this command manually"
 # Conditional stop hooks (project-wide lint on stop)
 # Detects project type by file existence and tool availability.
 # On failure, the result is returned to the AI agent so it can fix the issues
-# on runtimes that support stop-time feedback (Windsurf and Grok CLI remain best-effort).
+# on runtimes that support stop-time feedback (Windsurf remains best-effort).
 # condition fields (AND logic): file_exists, file_not_exists, command_exists, command_not_exists
 [[stop_hooks]]
 commands = ["cargo clippy --all-targets --all-features -- -D warnings", "cargo fmt --check"]
@@ -233,7 +234,7 @@ Stop hooks with a `condition` field run lint/typecheck commands based on the pro
 
 **Timeout handling:** `hook_timeout` accepts values up to `86400` seconds. For reported stop hooks (`report = true`), when a command exceeds `hook_timeout`, claw-hooks kills the process tree (SIGKILL) and returns the timeout as a block reason. If a direct child exits while a background grandchild still holds stdout/stderr open, claw-hooks allows a short drain grace and then kills the remaining process group. A successful direct child keeps its success status and collected output, so `sh -c 'sleep 60 &'` does not cause a false block. A failed child with an undrained pipe is reported as a drain timeout. Normal command failures — including those that explicitly exit with code `124` — also block as usual. `report = false` stop hooks are started detached with stdin/stdout/stderr set to null, so claw-hooks does not wait for them or enforce `hook_timeout`; wrap the command itself with a timeout tool if needed.
 
-Windsurf and Grok CLI are the exceptions here: Windsurf's `post_cascade_response` is an asynchronous post-hook, and every Grok event except `PreToolUse` is a post-hook whose stdout the agent ignores. On both, stop hooks still run but failures are treated as best-effort and are not surfaced back to the agent as a block.
+Windsurf is the exception here: its `post_cascade_response` is an asynchronous post-hook, so stop hooks still run, but their failures are treated as best-effort and are not surfaced back to the agent as a block.
 
 **Stop hook fields:**
 
@@ -301,7 +302,7 @@ Three consequences are worth planning for:
 
 > **Behavior change (after v26.9.104).** A failing `report = true` hook now keeps the later stages from running. Previously every stage ran regardless, so a `git-sc` hook in stage 5 could commit, and push, changes that a stage 1 check had just rejected, before the agent even saw the failure. To keep the old behavior for a hook, set `gate = false` on it.
 
-**Report behavior:** When `report = true` (or defaulting to true via `condition`), command failures are collected and returned to the AI agent as a block reason, which starts with a summary of the failed stages and the stages that were not run. When `report = false` (or defaulting to false without `condition`), commands are started fire-and-forget style and do not block the hook response. Detached commands run with stdin/stdout/stderr set to null; spawn failures are logged, but command output and exit status are not collected. On Windsurf and Grok CLI stop hooks, failures are always best-effort — the underlying hook is asynchronous (Windsurf) or its stdout is ignored (Grok).
+**Report behavior:** When `report = true` (or defaulting to true via `condition`), command failures are collected and returned to the AI agent as a block reason, which starts with a summary of the failed stages and the stages that were not run. When `report = false` (or defaulting to false without `condition`), commands are started fire-and-forget style and do not block the hook response. Detached commands run with stdin/stdout/stderr set to null; spawn failures are logged, but command output and exit status are not collected. On Windsurf, stop hook failures are always best-effort, because the underlying hook is asynchronous.
 
 **Session scope (agent-session suppression):** claw-hooks tells a delegated agent session from the main one automatically. By default (`session_scope = "primary"`), stop hooks run **only when the main session stops**. A stop that claw-hooks recognises as delegated (see below) therefore triggers no notification spam, no redundant lints, and no `git` auto-commit that would sweep the lead's unfinished edits into a commit. Set `session_scope = "all"` on a hook to restore the old run-everywhere behavior, or `"delegated"` for hooks that should run only for agent sessions (e.g. per-teammate cleanup).
 
@@ -310,7 +311,9 @@ A Claude Code Stop counts as delegated when either of these holds:
 - The payload carries both non-blank `agent_id` and `agent_type` (`agent_id` is documented as present only when the hook fires inside a subagent call). A main session launched with `--agent` can also carry `agent_type`, but not the subagent-specific `agent_id`, so it remains primary.
 - The hook runs under an agent-team teammate in split-pane mode (tmux or iTerm2). Such a teammate is a separate `claude` process, and its turn end fires an ordinary `Stop` without `agent_id`, so its payload looks like the main session's. claw-hooks therefore reads the command lines of its ancestor processes (up to 32, owned by the same user, on macOS and Linux) and looks for the three options Claude Code starts a teammate with: `--agent-id`, `--agent-name`, and `--team-name`, all in one command line. Anything started inside a teammate, such as a nested `claude -p`, counts as delegated too.
 
-When neither holds, or the ancestor processes cannot be read, the Stop is treated as the main session. Agents without a session-kind signal (Cursor, Windsurf, Codex CLI, Antigravity, Grok CLI) are always treated as the main session.
+When neither holds, or the ancestor processes cannot be read, the Stop is treated as the main session.
+
+On Grok CLI, a Stop counts as delegated when the payload carries `subagentType`, which Grok adds only inside a subagent. Agents without a session-kind signal (Cursor, Windsurf, Codex CLI, Antigravity, Devin) are always treated as the main session.
 
 An AI CLI started from inside the main session (such as `codex exec` or `claude -p`) is treated as the main session too: `claude -p` counts as delegated only when it is started inside a split-pane teammate. Every main-session stop hook therefore runs when the started CLI stops, and if it runs in the same working tree, an auto-commit hook also commits the starting session's unfinished edits. To prevent this, set `CLAW_HOOKS_STOP_ACTIVE=1` on the command that starts the CLI (see [Stop Hook Environment Variables](#stop-hook-environment-variables)).
 
@@ -390,11 +393,11 @@ Stop hook failed: noslop
 - The third line appears only when a retry was scheduled.
 - Hooks are named by program, the first word of each command, so `git-sc --all --yes --quiet` appears as `git-sc`. A stage lists at most 8 names, followed by `and N more`.
 
-The whole reason is truncated to `output_max_length` (1000 characters by default) and keeps its beginning, so the summary survives even when a long lint output is cut off.
+The whole reason stays within `output_max_length` (1000 characters by default). The summary comes first, and the failed hooks share what is left: short outputs are kept in full, and longer ones split the rest evenly, so one long lint output does not hide the others. When the hooks are too many for that, the reason keeps the first ones and ends with `... (and N more outputs omitted)`.
 
 ### One Retry at the Next Stop
 
-After a block, the agent fixes the failures and stops again. That second stop is a *continuing* stop — `stop_hook_active: true` on Claude Code and Codex CLI, `loop_count` 1 on Cursor — where claw-hooks normally runs no stop hooks, because running them again could return another block and keep the agent going forever. Without an exception, the stages that were not run (a commit, say) would wait for the stop at the end of the next turn, even after the agent had fixed everything.
+After a block, the agent fixes the failures and stops again. That second stop is a *continuing* stop — `stop_hook_active: true` on Claude Code and Codex CLI, `stopHookActive: true` on Grok CLI, `loop_count` 1 on Cursor — where claw-hooks normally runs no stop hooks, because running them again could return another block and keep the agent going forever. Without an exception, the stages that were not run (a commit, say) would wait for the stop at the end of the next turn, even after the agent had fixed everything.
 
 So when a gating failure keeps hooks in later stages from running, claw-hooks schedules one retry for that continuing stop:
 
@@ -406,8 +409,8 @@ A hook with `gate = false` in a stage that had not run can also fail during the 
 
 A retry is scheduled only when all of the following hold. When it is not, the block reason has no third line, and the stages that were not run wait for the next turn's stop.
 
-- The agent is Claude Code, Codex CLI, or Cursor. The other agents cannot tell claw-hooks that a stop is a continuing one (see below).
-- The agent sent a session ID: `session_id` on Claude Code and Codex CLI, `conversation_id` on Cursor.
+- The agent is Claude Code, Codex CLI, Grok CLI, or Cursor. For the other agents, see [Agents Without a Retry](#agents-without-a-retry).
+- The agent sent a session ID: `session_id` on Claude Code and Codex CLI, `sessionId` on Grok CLI, `conversation_id` on Cursor.
 - The stop comes from the main session, not a delegated one (see `session_scope` above).
 - claw-hooks could write the retry record to its state directory (`~/Library/Caches/claw-hooks` on macOS, `~/.cache/claw-hooks` on Linux, `%LOCALAPPDATA%\claw-hooks` on Windows; see [State Files](cli-reference.md#state-files)).
 
@@ -422,19 +425,18 @@ claw-hooks: the stop hook configuration changed after the failed stop, so the sc
 
 | Agent | How the notice is shown |
 |---|---|
-| Claude Code, Codex CLI | As `{"systemMessage":"…"}`, a warning for the user. It carries no decision and does not continue the conversation, so the agent still stops |
+| Claude Code, Codex CLI, Grok CLI | As `{"systemMessage":"…"}`, a warning for the user. It carries no decision and does not continue the conversation, so the agent still stops |
 | Cursor | Not shown: Cursor's stop output has only `followup_message`, which would send the text back to the agent as a new message. The notice is written to the debug log |
 
 On macOS with `nano_buddy = true`, NanoBuddy also shows the outcome in a speech bubble.
 
-### Windsurf, Grok CLI, and Antigravity CLI
+### Agents Without a Retry
 
-The gate works the same way on every agent: a failing gating hook keeps the later stages from running. These three agents send nothing that marks a stop as a continuing one, so no retry is scheduled:
+The gate works the same way on every agent: a failing gating hook keeps the later stages from running. No retry is scheduled on these three agents:
 
-- **Windsurf and Grok CLI** run stop hooks as post-hooks, so the failure is not returned to the agent. The stages that were not run start at the next stop where the checks pass; until then, the debug log records which stages were skipped.
+- **Windsurf** runs stop hooks as post-hooks, so the failure is not returned to the agent. The stages that were not run start at the next stop where the checks pass; until then, the debug log records which stages were skipped.
 - **Antigravity CLI** returns the failure with `"decision":"continue"`, and the following stop arrives as a new first stop, which runs every stage again. Give reported hooks an exit condition of their own there: claw-hooks cannot tell a loop from a new stop on Antigravity (see [Agent Integration](integrations.md#antigravity-cli)).
-
-Devin uses `stop_hook_active` to skip a continuing stop, but does not schedule a retry: a notice-only Stop output is not verified. Later stages therefore wait for the next normal stop.
+- **Devin** marks a continuing stop with `stop_hook_active`, and claw-hooks skips it, but no retry is scheduled because a notice-only Stop output is not verified there. Later stages therefore wait for the next normal stop.
 
 ## Stop Hook Environment Variables
 
@@ -554,11 +556,11 @@ What the checker receives, how its exit code is read, which agents receive its c
 - Each command template must contain exactly one `{file}` placeholder, and `{file}` cannot be the program itself.
 - An entry is either a command string or a table `{ command = "…", condition = { … } }`, which runs the command only when the condition holds (see [Conditional Entries](#conditional-entries)). The table accepts no other fields.
 - A command that cannot be started is reported with its program name and the cause, and a program that is missing is reported once per session (see [When a Command Cannot Be Started](#when-a-command-cannot-be-started)).
-- Runs on post-save/post-edit only: Claude `PostToolUse` (`Write`/`Edit`/`MultiEdit`/`NotebookEdit`), Cursor `afterFileEdit`, Windsurf `post_write_code`, Codex `PostToolUse` with `apply_patch`, Grok `PostToolUse` with a file path in `toolInput`, and Antigravity `PostToolUse` when the hook entry passes `--event PostToolUse` (the edited path comes from `toolCall.args.TargetFile`). Antigravity's post-hook output is fixed at `{}`, so diagnostics can't be returned there — use Stop hooks when you need the lint text itself.
+- Runs on post-save/post-edit only: Claude `PostToolUse` (`Write`/`Edit`/`MultiEdit`/`NotebookEdit`), Cursor `afterFileEdit`, Windsurf `post_write_code`, Codex `PostToolUse` with `apply_patch`, Grok `PostToolUse` from an editing tool (`search_replace`, `write`, `apply_patch`, …), Devin `PostToolUse` from `write` / `edit` / `notebook_edit` / `apply_patch`, and Antigravity `PostToolUse` when the hook entry passes `--event PostToolUse` (the edited path comes from `toolCall.args.TargetFile`). Antigravity's post-hook output is fixed at `{}`, so diagnostics can't be returned there — use Stop hooks when you need the lint text itself.
 - Codex `PostToolUse` + `Bash` passes through; `apply_patch` is parsed for changed file paths (delete-only patches are skipped).
-- Grok `PostToolUse` runs the hooks whenever `toolInput` carries `file_path` / `filePath`, so formatters still rewrite the file. Grok ignores post-hook stdout, though, so the lint text itself is not returned to the agent.
+- On Grok, claw-hooks goes by the tool's name rather than by the file path, because Grok's reading tools send a path too and a formatter must not rewrite a file the agent only read (see [Grok CLI](cli-reference.md#grok-cli---format-grok)).
 - A file path is rejected when it contains `../`, starts with `-`, or contains any of `` ` ``, `$`, `|`, `&`, `;`, `<`, `>`, `%`, `!`, `^`, `"`, a tab, a newline, or NUL. None of that file's commands start, and the agent receives a single `[ERROR] <reason>` for the file rather than one per command. Agent payloads missing required fields fail closed.
-- `hook_timeout` applies to each command separately, and the output returned to the agent is truncated at `output_max_length`.
+- `hook_timeout` applies to each command separately. The outputs of one edit's commands share `output_max_length`: short outputs are kept in full, and longer ones split the rest evenly, so a verbose linter does not hide the ones after it. When the commands are too many for that, the first ones are kept and the rest are summed up as `... (and N more outputs omitted)`.
 - Successful no-op formatter/linter notices are not returned to the agent. Output that reports a rewritten file, a warning, or a failure remains visible; command labels expose only the configured program name, not the expanded file path or argument summary.
 - Extension hooks, `"*"` included, are read from the global config only. `extension_hooks` in a project `.claw-hooks.toml` is ignored with a warning (see [Per-Project Configuration](#per-project-configuration)).
 
@@ -603,7 +605,8 @@ The label is the program's file name only, never its directory or the path of th
 | Codex CLI | `session_id` | `additionalContext` |
 | Windsurf | `trajectory_id` of `post_write_code` | exit 2 + stderr |
 | Cursor | `conversation_id` | Nowhere: `afterFileEdit` has no output schema |
-| Grok CLI | `sessionId` | Nowhere: post-hook stdout is ignored |
+| Grok CLI | `sessionId` | `additionalContext` |
+| Devin | `session_id` | `additionalContext` |
 | Antigravity CLI | `conversationId`, when present | Nowhere: the output is fixed at `{}` |
 
 Without a session ID, or when the state directory cannot be used, the notice is returned on every edit (still once per edit), without the closing sentence.

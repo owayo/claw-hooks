@@ -3000,6 +3000,35 @@ fn claude_write_context(file_path: &std::path::Path, config: &std::path::Path) -
 }
 
 #[test]
+fn test_patch_edit_hooks_use_final_paths_across_equivalent_spellings() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let config = write_temp_config(&dir, "[extension_hooks]\n\".rs\" = [\"echo {file}\"]\n");
+    let patch = "*** Begin Patch\n*** Add File: ./a.rs\n+x\n*** Update File: a.rs\n@@\n-x\n+y\n\
+                 *** Add File: src/b.rs\n+x\n*** Update File: src/./b.rs\n*** Move to: src/c.rs\n\
+                 @@\n-x\n+y\n*** Delete File: ./src//c.rs\n*** End Patch\n";
+    for format in ["codex", "grok", "devin"] {
+        let input = match format {
+            "grok" => serde_json::json!({
+                "hookEventName": "post_tool_use", "toolName": "apply_patch",
+                "toolInput": {"patch": patch}
+            }),
+            _ => serde_json::json!({
+                "hook_event_name": "PostToolUse", "tool_name": "apply_patch",
+                "tool_input": {"command": patch}
+            }),
+        };
+        let (stdout, stderr, code) =
+            run_hook_with_config_and_format(&input.to_string(), format, &config);
+        assert_eq!(code, 0, "{format}: {stderr}");
+        let answer: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        let context = answer["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert_eq!(context, "[echo] ./a.rs", "{format}");
+    }
+}
+
+#[test]
 fn test_catch_all_extension_hook_runs_on_every_file_after_extension_commands() {
     // "*" は拡張子のないファイルにも当たり、拡張子のキーのコマンドの後に動く。
     // "*" を TOML で先に書いても順序は変わらない

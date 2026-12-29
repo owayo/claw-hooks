@@ -99,7 +99,7 @@ impl StateStore {
     /// `First` を受け取るのは 1 つだけになる。新しく記録したときだけ、`max_age` より古い
     /// 記録を掃除する。
     pub fn mark_once(&self, kind: &str, key: &str, max_age: Duration) -> MarkOutcome {
-        let Some(dir) = self.kind_dir(kind) else {
+        let Some(dir) = self.kind_dir(kind, true) else {
             return MarkOutcome::Unavailable;
         };
         match OpenOptions::new()
@@ -123,17 +123,24 @@ impl StateStore {
     ///
     /// 一時ファイルへ書いてから rename するので、読み手が書きかけの内容を見ることは無い。
     pub fn put(&self, kind: &str, key: &str, contents: &[u8], max_age: Duration) -> bool {
-        let Some(dir) = self.kind_dir(kind) else {
+        let Some(dir) = self.kind_dir(kind, true) else {
             return false;
         };
         let temp = dir.join(format!("{}.tmp-{}", key, std::process::id()));
-        let written = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)
-            .and_then(|mut file| file.write_all(contents))
-            .and_then(|()| fs::rename(&temp, dir.join(key)));
-        match written {
+        // 作成に失敗したときは既存ファイルを消さない。後始末は自分が作ったものだけに限る。
+        let mut file = match fs::File::create_new(&temp) {
+            Ok(file) => file,
+            Err(e) => {
+                debug!(
+                    "state store: failed to create a temporary record ({:?})",
+                    e.kind()
+                );
+                return false;
+            }
+        };
+        let written = file.write_all(contents);
+        drop(file);
+        match written.and_then(|()| fs::rename(&temp, dir.join(key))) {
             Ok(()) => {
                 Self::prune(&dir, max_age);
                 true
@@ -152,7 +159,7 @@ impl StateStore {
     /// 内容を受け取る（他は `None`）。読めても消せなかった場合は `None` を返す
     /// （取り出したと見なすと、同じ記録を別のプロセスも使えてしまうため）。
     pub fn take(&self, kind: &str, key: &str) -> Option<Vec<u8>> {
-        let dir = self.kind_dir(kind)?;
+        let dir = self.kind_dir(kind, false)?;
         let path = dir.join(key);
         let metadata = fs::symlink_metadata(&path).ok()?;
         if !metadata.is_file() {
@@ -170,7 +177,7 @@ impl StateStore {
 
     /// `kind` のディレクトリからキーの記録を消す（無ければ何もしない）。
     pub fn remove(&self, kind: &str, key: &str) {
-        if let Some(dir) = self.kind_dir(kind)
+        if let Some(dir) = self.kind_dir(kind, false)
             && let Err(e) = fs::remove_file(dir.join(key))
             && e.kind() != ErrorKind::NotFound
         {
@@ -178,11 +185,11 @@ impl StateStore {
         }
     }
 
-    /// `kind` のディレクトリを用意して返す。使えない状態なら `None`。
-    fn kind_dir(&self, kind: &str) -> Option<PathBuf> {
+    /// 書き込み時だけディレクトリを作る。参照・削除だけの停止ではキャッシュを作らない。
+    fn kind_dir(&self, kind: &str, create: bool) -> Option<PathBuf> {
         let root = self.root.as_ref()?;
         let dir = root.join(kind);
-        if let Err(e) = create_private_dir_all(&dir) {
+        if create && let Err(e) = create_private_dir_all(&dir) {
             debug!(
                 "state store: failed to create the state directory ({:?})",
                 e.kind()
@@ -190,6 +197,9 @@ impl StateStore {
             return None;
         }
         if !is_private_dir(root) || !is_private_dir(&dir) {
+            if !create && !dir.exists() {
+                return None;
+            }
             warn!(
                 "⚠️ state store: the state directory is not a private directory owned by this user; \
                  state is not kept"
@@ -234,7 +244,15 @@ impl StateStore {
 
 /// 状態ファイルの名前（キー、またはキー + `.tmp-<pid>`）か。
 fn is_state_file_name(name: &str) -> bool {
-    let key = name.split_once(".tmp-").map_or(name, |(key, _)| key);
+    // 一時ファイルは put が出力する 10 進数の PID で終わるものに限る。
+    let key = if let Some((key, pid)) = name.split_once(".tmp-") {
+        if pid.starts_with(['0', '+']) || pid.parse::<u32>().is_err() {
+            return false;
+        }
+        key
+    } else {
+        name
+    };
     key.len() == KEY_HEX_LEN && key.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
@@ -334,6 +352,45 @@ mod tests {
         );
         assert_eq!(store.take("records", &key).as_deref(), Some(&b"second"[..]));
         assert_eq!(store.take("records", &key), None, "取り出した記録は消える");
+    }
+
+    #[test]
+    fn test_missing_retry_does_not_create_cache_directories() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("state");
+        let store = StateStore::at(&root);
+        let key = StateStore::key(&["session"]);
+        store.remove("records", &key);
+        assert_eq!(store.take("records", &key), None);
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn test_prune_only_treats_decimal_process_ids_as_temporary_records() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let key = StateStore::key(&["old"]);
+        for suffix in ["42", "", "42.bak", "memo", "+42", "0042", "4294967296"] {
+            let path = dir.path().join(format!("{key}.tmp-{suffix}"));
+            fs::File::create(&path)
+                .unwrap()
+                .set_modified(SystemTime::now() - 2 * DAY)
+                .unwrap();
+            StateStore::prune(dir.path(), DAY);
+            assert_eq!(path.exists(), suffix != "42", "{suffix}");
+        }
+    }
+
+    #[test]
+    fn test_put_leaves_an_existing_temporary_file_alone() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = StateStore::at(dir.path());
+        let key = StateStore::key(&["session"]);
+        let records = dir.path().join("records");
+        fs::create_dir(&records).unwrap();
+        let temp = records.join(format!("{key}.tmp-{}", std::process::id()));
+        fs::write(&temp, b"in progress").unwrap();
+        assert!(!store.put("records", &key, b"second", DAY));
+        assert_eq!(fs::read(temp).unwrap(), b"in progress");
     }
 
     #[test]

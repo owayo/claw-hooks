@@ -21,6 +21,52 @@ const MISSING_TOOL: &str = "claw-hooks-test-missing-tool";
 const NOT_REPEATED: &str = ". This notice is not repeated in this session.";
 
 #[test]
+fn test_failed_command_is_visible_next_to_other_diagnostics() {
+    let sandbox = Sandbox::new();
+    let source = sandbox.write_source("sample.rs");
+    let config = sandbox.write_config(
+        "[extension_hooks]\n\".rs\" = [\"sh lint.sh {file}\", \"echo detail {file}\"]\n",
+    );
+    for (output, expected) in [
+        (
+            "All checks passed!",
+            "[sh] command failed: All checks passed!",
+        ),
+        (
+            "1 file would be reformatted",
+            "[sh] command failed: 1 file would be reformatted",
+        ),
+        ("   | ^^^", "[sh] command failed without output"),
+        (
+            "All checks passed!\nerror: follow-up failed",
+            "[sh] error: follow-up failed",
+        ),
+        (
+            "\x1b[32mAll checks passed!\x1b[0m\n\nerror: follow-up failed",
+            "[sh] error: follow-up failed",
+        ),
+        (
+            "check ━━━━━━\nerror: follow-up failed",
+            "[sh] error: follow-up failed",
+        ),
+        (
+            "checking...\rerror: follow-up failed",
+            "[sh] error: follow-up failed",
+        ),
+    ] {
+        // 単独なら残る集計行も、別のコマンドの出力と連結すると除去されてしまう。
+        std::fs::write(
+            sandbox.path().join("lint.sh"),
+            format!("echo '{output}'\nexit 1\n"),
+        )
+        .unwrap();
+        let context = sandbox.edit(&config, &source, None).unwrap();
+        assert_eq!(context.lines().next(), Some(expected), "{context}");
+        assert!(context.contains("[echo] detail"), "{context}");
+    }
+}
+
+#[test]
 fn test_labeled_lint_source_preserves_literals_and_whitespace() {
     let sandbox = Sandbox::new();
     let source = sandbox.write_source("sample.rs");

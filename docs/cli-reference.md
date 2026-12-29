@@ -95,7 +95,7 @@ Uses the `hook_event_name` field for event detection:
 
 | `hook_event_name` | Required Fields | Internal Mapping |
 |-------------------|-----------------|------------------|
-| `preToolUse` (any tool) | — (`tool_input.command` selects the command path; without it the event passes through) | PreToolUse + Bash |
+| `preToolUse` (any tool) | `tool_name` (a nonblank `tool_input.command` selects the command path, otherwise the event passes through) | PreToolUse + Bash |
 | `beforeShellExecution` | `command` | PreToolUse + Bash |
 | `afterFileEdit` / `afterTabFileEdit` | `file_path` / `filePath` | PostToolUse + Write |
 | `stop` | — (`loop_count` is read when present) | Stop |
@@ -157,7 +157,7 @@ Required-field validation is limited to what claw-hooks actually uses for a deci
 
 ### Codex CLI (`--format codex`)
 
-Codex puts the patch in `tool_input.command`. Codex, Grok and Devin share the same path extraction for `apply_patch`. Each added or updated path is processed once. A `*** Move to:` header replaces the source with its destination. A `*** Delete File:` header removes that path even if an earlier step edited it. Adding it again puts it back in the list.
+Codex puts the patch in `tool_input.command`. Codex, Grok and Devin share the same path extraction for `apply_patch`. Each added or updated path is processed once. A `*** Move to:` header replaces the source with its destination. A `*** Delete File:` header removes that path even if an earlier step edited it. Adding it again puts it back in the list. The comparison ignores `.` components and repeated path separators. The hook receives the original spelling. The comparison leaves `..` intact and never follows symlinks.
 
 Validation is limited to the fields claw-hooks actually reads: the event name, `tool_name` / `tool_input` (plus `tool_input.command` for `Bash` and the patch body for `apply_patch`), and `stop_hook_active` on `Stop`. The official docs present `session_id`, `cwd`, `model`, `transcript_path`, `turn_id`, and `permission_mode` as the shared fields you will usually see rather than as a strict schema — their own `SessionEnd` example payload omits `model` — so requiring them meant a single absent field could fail closed on every hook call. Out-of-scope pass-through events are not validated at all.
 
@@ -478,6 +478,6 @@ claw-hooks runs as one process per hook event, so the two things that must outli
 | `stop-retry/` | A gating stop hook failed and a retry was scheduled ([details](configuration.md#one-retry-at-the-next-stop)) | `{"version":1,"failed_stage":<stage>,"fingerprint":"<16 hex digits>"}` |
 
 - Each file is named by a 16-hex-digit hash (FNV-1a 64) of its key: a version tag, the agent, and the session ID, plus the program for a notice (and the working directory when the program is a relative path). Session IDs, paths and commands are never written out. The `fingerprint` is a hash of the `[[stop_hooks]]` configuration, so a retry is skipped when that configuration changed in between.
-- A retry record is deleted when the next continuing stop reads it, and at the next first stop of the same session. Any record older than 7 days is deleted when a new record is written.
+- A retry record is deleted when the next continuing stop reads it, and at the next first stop of the same session. Writing a new record checks up to 1,000 directory entries and removes records older than 7 days. Only a key followed by `.tmp-` and a decimal process ID counts as a temporary record.
 - On Unix the directories are created with mode `0700`. claw-hooks leaves the state unused when the directory is a symbolic link or not a directory, or, on Unix, when another user owns it or the group or others can write to it. Missing-program notices are then returned on every edit, and no retry is scheduled.
 - The directory can be deleted at any time. A notice may then be shown once more, and a scheduled retry is dropped, which leaves the stages that were not run for the next turn's stop.

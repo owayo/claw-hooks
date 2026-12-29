@@ -83,6 +83,8 @@ Grok CLI と Devin もこの設定ファイルを読み込みます。どちら�
 
 > **停止時 lint を使うならプロジェクトフックに置いてください。** Cursor はプロジェクトフック（`<project>/.cursor/hooks.json`）をプロジェクトルートで、ユーザーフック（`~/.cursor/hooks.json`）を `~/.cursor/` で実行します。claw-hooks の `condition = { file_exists = "Cargo.toml" }` による判定、`.claw-hooks.toml` の探索、各フックの作業ディレクトリはいずれもそのディレクトリを基準にするため、ユーザーレベルに登録するとプロジェクト種別の条件が無言で不成立になります。条件なしのフック（`git-sc` の自動コミット等）はリポジトリではなく Cursor の設定ディレクトリで走ります。
 
+Tab 補完で編集したファイルも整形するには、`afterTabFileEdit` にも同じコマンドを登録します。
+
 > **保存後の診断は Cursor へ返せません。** `afterFileEdit` には出力スキーマが定義されていないため、フォーマッターによるファイル書き換えは反映されますが、linter のテキストを渡す先がありません。診断が必要な場合はプロジェクト全体の lint を `stop` フックで回してください（`followup_message` 経由で返ります）。
 
 Cursor のフックの公式ページは、現在 Grok Build のドキュメントの [Agents Window hooks](https://docs.grok.com/build/agents-window/hooks) に転送されます。Agents Window も同じ `.cursor/hooks.json` を読み、イベント名も同じ camelCase なので、この節の設定を使ってください。Grok のターミナル UI については [Grok CLI](#grok-cli) を参照してください。
@@ -145,7 +147,7 @@ Cursor のフックの公式ページは、現在 Grok Build のドキュメン�
 
 ## Codex CLI
 
-`~/.codex/hooks.json`（ユーザー）に追加:
+`$CODEX_HOME/hooks.json`（通常は `~/.codex/hooks.json`）か、信頼済みプロジェクトの `.codex/hooks.json` のどちらかに登録します。両方に同じ設定を書くと、フォーマッターや Stop コマンドが二重に実行されることがあります。追加・変更した定義は [`/hooks`](https://learn.chatgpt.com/docs/hooks#review-and-trust-hooks) で内容を確認し、信頼する設定にしてください。
 
 ```json
 {

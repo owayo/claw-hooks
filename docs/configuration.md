@@ -190,8 +190,9 @@ dd_block = false  # Allow dd in this project
 ".rs" = ["rustfmt {file}"]
 ```
 
+Register the hooks in `my-project/.claude/settings.json`.
+
 ```json
-// my-project/.claude/settings.json
 {
   "hooks": {
     "PreToolUse": [{
@@ -407,7 +408,7 @@ So when a gating failure keeps hooks in later stages from running, claw-hooks sc
 2. If they all pass, the stages that were not run start — every hook in them whose condition holds, detached ones included — and the agent is allowed to stop.
 3. If a gating hook fails during the retry, whether it failed before or sits in a stage that had not run, the stages after it are not run and the agent is still allowed to stop. The retry never returns a block, so it cannot start a loop; the user is notified instead (below), and no further retry is scheduled.
 
-A hook with `gate = false` in a stage that had not run can also fail during the retry; that failure is only written to the debug log. The retry runs at most once, and only at the continuing stop right after the block: a later continuing stop runs nothing, as before. If the `[[stop_hooks]]` configuration changed between the two stops, no hook runs and the user is notified that the retry was skipped. A retry that was never used is discarded at the next first stop, which runs every stage again anyway.
+A hook with `gate = false` in a stage that had not run can also fail during the retry; that failure is only written to the debug log. The retry runs at most once, and only at the continuing stop right after the block: a later continuing stop runs nothing, as before. If the `[[stop_hooks]]` configuration changed between the two stops, no hook runs and the user is notified that the retry was skipped. Removing every Stop hook also cancels the pending retry. Restoring the configuration later cannot revive it. A retry that was never used is discarded at the next first stop, which runs every stage again anyway.
 
 A retry is scheduled only when all of the following hold. When it is not, the block reason has no third line, and the stages that were not run wait for the next turn's stop.
 
@@ -558,12 +559,12 @@ What the checker receives, how its exit code is read, which agents receive its c
 - Each command template must contain exactly one `{file}` placeholder, and `{file}` cannot be the program itself.
 - An entry is either a command string or a table `{ command = "…", condition = { … } }`, which runs the command only when the condition holds (see [Conditional Entries](#conditional-entries)). The table accepts no other fields.
 - A command that cannot be started is reported with its program name and the cause, and a program that is missing is reported once per session (see [When a Command Cannot Be Started](#when-a-command-cannot-be-started)).
-- Runs on post-save/post-edit only: Claude `PostToolUse` (`Write`/`Edit`/`MultiEdit`/`NotebookEdit`), Cursor `afterFileEdit`, Windsurf `post_write_code`, Codex `PostToolUse` with `apply_patch`, Grok `PostToolUse` from an editing tool (`search_replace`, `write`, `apply_patch`, …), Devin `PostToolUse` from `write` / `edit` / `notebook_edit` / `apply_patch`, and Antigravity `PostToolUse` when the hook entry passes `--event PostToolUse` (the edited path comes from `toolCall.args.TargetFile`). Antigravity's post-hook output is fixed at `{}`, so diagnostics can't be returned there — use Stop hooks when you need the lint text itself.
+- Runs on post-save/post-edit only: Claude `PostToolUse` (`Write`/`Edit`/`MultiEdit`/`NotebookEdit`), Cursor `afterFileEdit` / `afterTabFileEdit`, Windsurf `post_write_code`, Codex `PostToolUse` with `apply_patch`, Grok `PostToolUse` from an editing tool (`search_replace`, `write`, `apply_patch`, …), Devin `PostToolUse` from `write` / `edit` / `notebook_edit` / `apply_patch`, and Antigravity `PostToolUse` when the hook entry passes `--event PostToolUse` (the edited path comes from `toolCall.args.TargetFile`). Antigravity's post-hook output is fixed at `{}`, so diagnostics can't be returned there — use Stop hooks when you need the lint text itself.
 - Codex `PostToolUse` + `Bash` passes through; `apply_patch` is parsed for changed file paths (delete-only patches are skipped).
 - On Grok, claw-hooks goes by the tool's name rather than by the file path, because Grok's reading tools send a path too and a formatter must not rewrite a file the agent only read (see [Grok CLI](cli-reference.md#grok-cli---format-grok)).
 - A file path is rejected when it contains `../`, starts with `-`, or contains any of `` ` ``, `$`, `|`, `&`, `;`, `<`, `>`, `%`, `!`, `^`, `"`, a tab, a newline, or NUL. None of that file's commands start, and the agent receives a single `[ERROR] <reason>` for the file rather than one per command. Agent payloads missing required fields fail closed.
 - `hook_timeout` applies to each command separately. The outputs of one edit's commands share `output_max_length`: short outputs are kept in full, and longer ones split the rest evenly, so a verbose linter does not hide the ones after it. When the commands are too many for that, the first ones are kept and the rest are summed up as `... (and N more outputs omitted)`.
-- Successful no-op formatter/linter notices are not returned to the agent. Output that reports a rewritten file, a warning, or a failure remains visible; command labels expose only the configured program name, not the expanded file path or argument summary.
+- Successful no-op formatter/linter notices are not returned to the agent. Rewrites, warnings and failures remain visible. A failed command that only printed a summary such as `All checks passed!` gets a `[tool] command failed:` prefix. If normalization leaves no text, the message is `[tool] command failed without output`. Labels contain only the program name.
 - Extension hooks, `"*"` included, are read from the global config only. `extension_hooks` in a project `.claw-hooks.toml` is ignored with a warning (see [Per-Project Configuration](#per-project-configuration)).
 
 > **What to run under `"*"`.** `"*"` is meant for a tool that decides for itself which files to check and prints nothing for files it skips or finds clean, such as `noslop hook file {file}`. With such a tool, the list of target extensions lives only in the tool's own configuration instead of in both places. Because `"*"` commands start on every edit and receive binary and very large files too, pick tools that finish quickly on files they do not handle.

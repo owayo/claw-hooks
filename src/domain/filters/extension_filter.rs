@@ -13,7 +13,9 @@ use crate::config::{ExtensionHookCommand, HookCondition};
 use crate::domain::command::{
     configure_process_group, display_label, run_with_timeout, spawn_serialized,
 };
-use crate::domain::normalize::{join_tool_outputs, normalize_lint_output};
+use crate::domain::normalize::{
+    is_redundant_tool_summary_line, join_tool_outputs, normalize_command_body,
+};
 use crate::domain::state_store::{MarkOutcome, StateStore};
 use crate::domain::{AgentProfile, Decision, FileOperationInput, HookEvent, HookInput, ToolInput};
 
@@ -57,6 +59,33 @@ struct CommandResult {
     success: bool,
     /// 結合された stdout と stderr の出力
     output: String,
+}
+
+impl CommandResult {
+    /// 成功時の定型文だけを抑止し、失敗は他のコマンドの診断と並んでも見えるようにする。
+    fn feedback(&self) -> Option<String> {
+        // ruff の設定警告や ANSI 装飾を除いた後で判定する。
+        let normalized = normalize_command_body(&self.output);
+        // 集計行と診断を隔てていた空行を飛ばし、最初に残る診断へラベルを付ける。
+        let body = normalized.trim_start_matches('\n');
+        let label = &self.display_label;
+        if body.is_empty() {
+            return (!self.success).then(|| format!("[{label}] command failed without output"));
+        }
+        if self.success && crate::domain::is_noop_success_output(body) {
+            return None;
+        }
+        // 集計行しかない失敗は、出力の連結後に「他の診断がある」と判定されると
+        // ラベルごと消える。失敗したことを先頭に明記してから連結する。
+        if !self.success
+            && body
+                .lines()
+                .all(|line| line.is_empty() || is_redundant_tool_summary_line(line))
+        {
+            return Some(format!("[{label}] command failed: {body}"));
+        }
+        Some(format!("[{label}] {body}"))
+    }
 }
 
 /// 1 コマンドを動かせなかった理由。
@@ -610,39 +639,7 @@ impl ExtensionHookFilter {
             }
             match self.execute_command(&entry.command, file_path) {
                 Ok(result) => {
-                    // 終了コードだけで失敗したコマンドも、エージェントが認識できるようにする。
-                    if !result.success && result.output.is_empty() {
-                        outputs.push(format!(
-                            "[{}] command failed without output",
-                            result.display_label
-                        ));
-                        continue;
-                    }
-                    // 成功時の no-op 完了メッセージ（`1 file already formatted` /
-                    // `All checks passed!` 等）は編集のたびに毎回出る定型通知で、
-                    // エージェントに返しても行動につながらないため破棄する。
-                    //
-                    // 判定は「正規化後」の文字列で行う。生の出力には正規化で捨てられる
-                    // ノイズが混ざり得るためである。例えば ruff の
-                    // `check --select D...` は stdout に `All checks passed!` を出しつつ
-                    // stderr へ毎回 `warning: ... are incompatible. Ignoring ...` を出す。
-                    // 生の結合文字列で判定すると「no-op ではない」と見なされて出力が残り、
-                    // その後の正規化で警告だけが消えるため、結果として
-                    // `[ruff] All checks passed!` が編集のたびにエージェントへ返っていた。
-                    // 収集する文字列自体は変更しない（正規化は最後に一度だけ適用する）。
-                    //
-                    // 正規化で中身が空になった場合も no-op とみなす。正規化はノイズ行
-                    // （ルールセット非互換警告・冗長な集計行・枠線など）を落とすため、
-                    // 「ノイズしか無かった」出力はここで空文字列になる。これを no-op に
-                    // 含めないと、空の追加コンテキストをエージェントへ返してしまう。
-                    let normalized_output = normalize_lint_output(&result.output);
-                    let noop_success = result.success
-                        && (normalized_output.is_empty()
-                            || crate::domain::is_noop_success_output(&normalized_output));
-                    // 空でない出力を収集（警告、エラー、lint メッセージ）
-                    if !result.output.is_empty() && !noop_success {
-                        outputs.push(format!("[{}] {}", result.display_label, result.output));
-                    }
+                    outputs.extend(result.feedback());
                 }
                 Err(failure) => {
                     failure.log();
@@ -819,7 +816,7 @@ impl Filter for ExtensionHookFilter {
         }
 
         // 出力がある場合は追加コンテキスト付きの Allow を返す
-        // lint 警告/エラーをエージェントに渡す（Claude Code のみ）
+        // lint の警告・エラーの返し方は各エージェントのアダプターで決める。
         // コマンドを動かせなかった知らせは先頭に、正規化せずに置く（切り詰めで消えないように。
         // `RunContext::notices` 参照）。コマンドの出力はトークン効率のため正規化し
         // （ANSI 除去、空行圧縮）、知らせの後に残る長さをコマンドどうしで分け合う

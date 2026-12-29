@@ -14,7 +14,7 @@ use crate::domain::command::{
     configure_process_group, display_label, run_with_timeout, spawn_serialized,
 };
 use crate::domain::normalize::{
-    is_redundant_tool_summary_line, join_tool_outputs, normalize_lint_output,
+    is_redundant_tool_summary_line, join_tool_outputs, normalize_command_body,
 };
 use crate::domain::state_store::{MarkOutcome, StateStore};
 use crate::domain::{AgentProfile, Decision, FileOperationInput, HookEvent, HookInput, ToolInput};
@@ -65,30 +65,24 @@ impl CommandResult {
     /// 成功時の定型文だけを抑止し、失敗は他のコマンドの診断と並んでも見えるようにする。
     fn feedback(&self) -> Option<String> {
         // ruff の設定警告や ANSI 装飾を除いた後で判定する。
-        let normalized = normalize_lint_output(&self.output);
+        let normalized = normalize_command_body(&self.output);
+        // 集計行と診断を隔てていた空行を飛ばし、最初に残る診断へラベルを付ける。
+        let body = normalized.trim_start_matches('\n');
         let label = &self.display_label;
-        if normalized.is_empty() {
+        if body.is_empty() {
             return (!self.success).then(|| format!("[{label}] command failed without output"));
         }
-        if self.success && crate::domain::is_noop_success_output(&normalized) {
+        if self.success && crate::domain::is_noop_success_output(body) {
             return None;
         }
         // 集計行しかない失敗は、出力の連結後に「他の診断がある」と判定されると
         // ラベルごと消える。失敗したことを先頭に明記してから連結する。
         if !self.success
-            && normalized
+            && body
                 .lines()
                 .all(|line| line.is_empty() || is_redundant_tool_summary_line(line))
         {
-            return Some(format!("[{label}] command failed: {normalized}"));
-        }
-        // 先頭の集計行にラベルを付けると、集計を省いたときに診断の出所まで消える。
-        // 全コマンド共通のパス短縮は連結時に行うため、残りは元の表記を使う。
-        let mut body = self.output.as_str();
-        while let Some((line, rest)) = body.split_once('\n')
-            && (line.trim().is_empty() || is_redundant_tool_summary_line(line.trim()))
-        {
-            body = rest;
+            return Some(format!("[{label}] command failed: {body}"));
         }
         Some(format!("[{label}] {body}"))
     }

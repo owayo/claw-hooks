@@ -230,8 +230,16 @@ pub fn strip_ansi_codes(input: &str) -> String {
 ///   - 出力がその行だけの場合は「問題なし」の唯一の手掛かりなので残す
 pub fn normalize_lint_output(output: &str) -> String {
     let stripped = strip_ansi_codes(output);
-    let stripped = strip_common_path_prefix(&stripped);
+    normalize_lines(&strip_common_path_prefix(&stripped))
+}
 
+/// ツール名を付ける前に、制御文字や後で消える集計行を取り除く。
+/// パスは全ツールに共通する部分だけを短くするため、連結まで元の長さを保つ。
+pub(crate) fn normalize_command_body(output: &str) -> String {
+    normalize_lines(&strip_ansi_codes(output))
+}
+
+fn normalize_lines(stripped: &str) -> String {
     let mut lines = Vec::new();
     let mut prev_blank = false;
     let mut in_unified_diff = false;

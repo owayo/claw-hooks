@@ -190,8 +190,9 @@ dd_block = false  # このプロジェクトでは dd を許可
 ".rs" = ["rustfmt {file}"]
 ```
 
+`my-project/.claude/settings.json` にフックを登録します。
+
 ```json
-// my-project/.claude/settings.json
 {
   "hooks": {
     "PreToolUse": [{

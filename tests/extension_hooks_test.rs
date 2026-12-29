@@ -41,6 +41,18 @@ fn test_failed_command_is_visible_next_to_other_diagnostics() {
             "All checks passed!\nerror: follow-up failed",
             "[sh] error: follow-up failed",
         ),
+        (
+            "\x1b[32mAll checks passed!\x1b[0m\n\nerror: follow-up failed",
+            "[sh] error: follow-up failed",
+        ),
+        (
+            "check ━━━━━━\nerror: follow-up failed",
+            "[sh] error: follow-up failed",
+        ),
+        (
+            "checking...\rerror: follow-up failed",
+            "[sh] error: follow-up failed",
+        ),
     ] {
         // 単独なら残る集計行も、別のコマンドの出力と連結すると除去されてしまう。
         std::fs::write(

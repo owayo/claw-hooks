@@ -190,8 +190,9 @@ dd_block = false  # Allow dd in this project
 ".rs" = ["rustfmt {file}"]
 ```
 
+Register the hooks in `my-project/.claude/settings.json`.
+
 ```json
-// my-project/.claude/settings.json
 {
   "hooks": {
     "PreToolUse": [{

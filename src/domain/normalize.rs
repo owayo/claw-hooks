@@ -123,16 +123,6 @@ pub fn strip_ansi_codes(input: &str) -> String {
     while let Some(c) = chars.next() {
         if c == '\x1b' {
             match chars.peek() {
-                Some('[') => {
-                    chars.next(); // '[' を消費
-                    // CSIシーケンス: ESC [ ... 終端バイト (0x40-0x7e)
-                    while let Some(&c) = chars.peek() {
-                        chars.next();
-                        if ('\x40'..='\x7e').contains(&c) {
-                            break;
-                        }
-                    }
-                }
                 Some(']') => {
                     chars.next(); // ']' を消費
                     // OSCシーケンス: ESC ] ... (BEL または ESC \ で終端)
@@ -170,34 +160,19 @@ pub fn strip_ansi_codes(input: &str) -> String {
                         chars.next();
                     }
                 }
-                Some(&next) if ('\x20'..='\x2f').contains(&next) => {
-                    // ECMA-48 のエスケープシーケンス:
-                    //   ESC + 中間バイト(0x20-0x2F)を0個以上 + 終端バイト(0x30-0x7E)
-                    // 例: `ESC ( B`（terminfo の sgr0 = `\E(B\E[m` が出す G0 文字集合指定）、
-                    // `ESC ) 0`、`ESC # 8`。
-                    //
-                    // 中間バイトを読み飛ばさないと終端バイト（上記なら `B`）が本文へ混入し、
-                    // 行が `B+ assert!(` のようになる。すると差分行・ソース行・枠線の判定が
-                    // すべて外れ、後続の正規化（重複除去・進捗行圧縮・枠線除去）が
-                    // その行に対して一切効かなくなる。
-                    while let Some(&c) = chars.peek() {
-                        if ('\x20'..='\x2f').contains(&c) {
-                            chars.next();
-                        } else {
-                            break;
-                        }
-                    }
-                    // 終端バイトを消費する（欠けている場合は不正シーケンスとして触らない）
-                    if let Some(&c) = chars.peek()
-                        && ('\x30'..='\x7e').contains(&c)
-                    {
-                        chars.next();
-                    }
+                _ => {
+                    // CSI は ESC [ に続くパラメーターを先に消費する。途中で切れたときは
+                    // 改行・次の ESC・日本語を巻き込まず、外側のループで処理する。
+                    let final_start = if chars.next_if_eq(&'[').is_some() {
+                        while chars.next_if(|c| ('\x30'..='\x3f').contains(c)).is_some() {}
+                        '\x40'
+                    } else {
+                        '\x30'
+                    };
+                    // ECMA-48 の中間バイトと終端バイト。CSI 以外の ESC ( B や ESC 7 も扱う。
+                    while chars.next_if(|c| ('\x20'..='\x2f').contains(c)).is_some() {}
+                    chars.next_if(|c| (final_start..='\x7e').contains(c));
                 }
-                Some(_) => {
-                    chars.next(); // ESC後の1文字を消費 (SS2/SS3、ESC 7 / ESC 8 等)
-                }
-                None => {}
             }
         } else if c == '\x0e' || c == '\x0f' {
             // SO (0x0E) / SI (0x0F) は ESC を伴わない生の C0 制御文字として現れる
@@ -414,7 +389,7 @@ fn drop_redundant_tool_summary_lines(lines: Vec<String>) -> Vec<String> {
 }
 
 /// 診断が併記されているときに冗長になる集計行・締めの行かどうかを判定する。
-fn is_redundant_tool_summary_line(line: &str) -> bool {
+pub(crate) fn is_redundant_tool_summary_line(line: &str) -> bool {
     // biome の集計行（`Checked N file(s) in <時間>. No fixes applied.`）。
     // `Fixed N file(s).` は「ファイルが書き換えられた」シグナルなので対象外。
     // （`is_noop_success_line` が入口で `[tool] ` ラベルを剥がす）
@@ -519,7 +494,49 @@ fn dedup_repeated_source_context_lines(lines: Vec<String>) -> Vec<String> {
     result
 }
 
-/// 直前の診断と逐語一致するソース抜粋ブロックを除去する。
+/// Ruff の修正可能な診断から、見出しとファイル名を取り出す。
+/// 末尾の行番号・列番号だけを分離し、ドライブ名や空白を含むパスにも対応する。
+fn ruff_fix_header<'a>(title: &'a str, location: &'a str) -> Option<(&'a str, &'a str)> {
+    let title = title.strip_prefix("[ruff] ").unwrap_or(title);
+    let (rule, message) = title.split_once(": [*] ")?;
+    if message.is_empty()
+        || !rule.contains('-')
+        || !rule.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+    {
+        return None;
+    }
+    let (path_line, col) = location.strip_prefix("-> ")?.rsplit_once(':')?;
+    let (path, line) = path_line.rsplit_once(':')?;
+    if path.is_empty() || line.parse::<u32>().ok()? == 0 || col.parse::<u32>().ok()? == 0 {
+        return None;
+    }
+    Some((title, path))
+}
+
+/// 空行で区切られた連続する診断だけをまとめる。ツールの切り替わりや他の出力をまたがない。
+fn mark_repeated_ruff_titles(lines: &[String], drop_flags: &mut [bool]) {
+    let mut previous = None;
+    for (index, (heading, location)) in lines.iter().zip(lines.iter().skip(1)).enumerate() {
+        if index > 0 && !lines[index - 1].is_empty() {
+            continue;
+        }
+        let Some((title, file)) = ruff_fix_header(heading, location) else {
+            previous = None;
+            continue;
+        };
+        // 位置と修正差分はすべて残す。ラベル付きの行は別コマンドの先頭なので省略しない。
+        if let Some((last_title, last_file, last_location)) = previous
+            && heading == last_title
+            && file == last_file
+            && location != last_location
+        {
+            drop_flags[index] = true;
+        }
+        previous = Some((title, file, location));
+    }
+}
+
+/// 直前の診断と逐語一致するソース抜粋ブロックと Ruff の重複見出しを除去する。
 ///
 /// ruff / biome は、同じ箇所を指す診断が連続すると診断ごとに同一のソース抜粋を
 /// 丸ごと再掲する。例えば 1 つの関数定義に対する `ANN201` / `D103` / `ANN001` や、
@@ -549,8 +566,9 @@ fn dedup_repeated_source_context_lines(lines: Vec<String>) -> Vec<String> {
 /// 適用すべき修正内容が失われることはない。
 fn drop_duplicate_excerpt_blocks_across_diagnostics(lines: Vec<String>) -> Vec<String> {
     let mut drop_flags = vec![false; lines.len()];
+    mark_repeated_ruff_titles(&lines, &mut drop_flags);
     // 直前の診断が持っていた抜粋ブロック（除去の有無に関わらず元の値を保持する）。
-    let mut previous_excerpt: Option<Vec<String>> = None;
+    let mut previous_excerpt: Option<&[String]> = None;
     let mut index = 0usize;
 
     while index < lines.len() {
@@ -583,8 +601,8 @@ fn drop_duplicate_excerpt_blocks_across_diagnostics(lines: Vec<String>) -> Vec<S
             block_end += 1;
         }
 
-        let block = lines[block_start..block_end].to_vec();
-        if let Some(previous) = previous_excerpt.as_ref() {
+        let block = &lines[block_start..block_end];
+        if let Some(previous) = previous_excerpt {
             // 直前の診断が既に見せた行を、抜粋の先頭から連続する範囲に限って落とす。
             // 抜粋が丸ごと一致する場合は全行がこの範囲に入るため、完全一致の除去も
             // ここに含まれる。
@@ -1363,6 +1381,65 @@ fn common_directory_prefix<'a>(paths: &[&'a str]) -> &'a str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_incomplete_escape_preserves_the_next_diagnostic() {
+        for escape in ["\x1b", "\x1b[", "\x1b[31", "\x1b[?25"] {
+            for tail in ["\nerror: failed", "\r\n日本語の診断", "未完了", "\t次"] {
+                assert_eq!(
+                    strip_ansi_codes(&format!("head{escape}{tail}")),
+                    format!("head{tail}")
+                );
+            }
+            assert_eq!(
+                strip_ansi_codes(&format!("{escape}\x1b[31merror\x1b[0m")),
+                "error"
+            );
+        }
+        assert_eq!(strip_ansi_codes("\x1b[?25ltext\x1b[0 q"), "text");
+    }
+
+    #[test]
+    fn test_repeated_ruff_fix_headings_keep_locations_and_edits() {
+        let title = "missing-whitespace-around-operator: [*] Missing whitespace around operator";
+        let input = format!(
+            "[ruff] {title}\n --> example.py:6:6\n  - a=1\n6 + a = 1\n\n\
+             {title}\n --> example.py:7:6\n  - b=2\n7 + b = 2\n\n\
+             {title}\n --> example.py:8:6\n  - c=3\n8 + c = 3\nFound 3 errors."
+        );
+        let result = normalize_lint_output(&input);
+        assert_eq!(
+            result,
+            format!(
+                "[ruff] {title}\n-> example.py:6:6\n- a=1\n6 + a = 1\n\n\
+             -> example.py:7:6\n- b=2\n7 + b = 2\n\n\
+             -> example.py:8:6\n- c=3\n8 + c = 3\nFound 3 errors."
+            )
+        );
+        assert_eq!(normalize_lint_output(&result), result);
+    }
+
+    #[test]
+    fn test_ruff_grouping_stops_at_other_files_rules_and_tool_boundaries() {
+        let title = "unused-import: [*] unused import";
+        let separated =
+            format!("{title}\n-> a.py:1:1\n\n[other] unrelated\n\n{title}\n-> a.py:2:1");
+        assert_eq!(normalize_lint_output(&separated), separated);
+        for other in [
+            "-> b.py:2:1",
+            "-> a.py:bad:1",
+            "-> a.py:2",
+            "-> a.py:1:1",
+            "error: other tool\n-> a.py:2:1",
+        ] {
+            let text = format!("{title}\n-> a.py:1:1\n\n{title}\n{other}");
+            assert_eq!(normalize_lint_output(&text), text);
+        }
+        let text = format!(
+            "{title}\n-> a.py:1:1\n\nother-rule: [*] other\n-> a.py:2:1\n\n{title}\n-> a.py:3:1\n\n[ruff] {title}\n-> a.py:4:1"
+        );
+        assert_eq!(normalize_lint_output(&text), text);
+    }
 
     #[test]
     fn test_normalize_preserves_absolute_paths_in_numbered_source() {

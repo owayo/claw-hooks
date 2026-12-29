@@ -250,7 +250,9 @@ impl StopHookFilter {
             }
             reason.push_str(&stderr);
         }
-        reason.trim().to_string()
+        // 末尾の空白は差分の変更行や空の文脈行に属する。改行だけを落とす。
+        reason.truncate(reason.trim_end_matches(['\r', '\n']).len());
+        reason
     }
 
     /// 停止の種類を判定する（ループ防止）。
@@ -261,7 +263,7 @@ impl StopHookFilter {
         // クロスプロセス再帰ループ防止
         if stop_active {
             debug!(
-                "⛔ {}=1 detected, skipping all stop hooks (cross-process loop prevention)",
+                "⛔ {} is set, skipping all stop hooks (cross-process loop prevention)",
                 STOP_ACTIVE_ENV
             );
             return StopPhase::Skip;
@@ -1010,7 +1012,8 @@ impl Filter for StopHookFilter {
     }
 
     fn execute(&self, input: &HookInput) -> Decision {
-        self.execute_stop(input, std::env::var(STOP_ACTIVE_ENV).is_ok())
+        // 値の内容や文字コードにかかわらず、設定されていれば再帰を止める。
+        self.execute_stop(input, std::env::var_os(STOP_ACTIVE_ENV).is_some())
     }
 
     fn priority(&self) -> u32 {
@@ -2712,6 +2715,29 @@ mod tests {
         let reason = StopHookFilter::build_reason("cmd", &output);
         assert!(reason.contains("stdout content"));
         assert!(reason.contains("stderr content"));
+    }
+
+    #[test]
+    fn test_build_reason_preserves_trailing_diff_whitespace() {
+        let diff = "@@ -1,2 +1,2 @@\n-old\n+new  \n ";
+        for stderr in [true, false] {
+            let mut output = std::process::Output {
+                status: exit_code_one(),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            };
+            let stream = if stderr {
+                &mut output.stderr
+            } else {
+                &mut output.stdout
+            };
+            *stream = format!("{diff}\r\n").into_bytes();
+            let reason = StopHookFilter::build_reason("fmt", &output);
+            assert_eq!(
+                crate::domain::normalize_lint_output(&reason),
+                format!("Stop hook failed: fmt\n{diff}")
+            );
+        }
     }
 
     #[test]

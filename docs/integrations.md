@@ -83,6 +83,8 @@ Add to `<project>/.cursor/hooks.json` (project) or `~/.cursor/hooks.json` (user)
 
 > **Prefer project hooks when you use stop-time lint.** Cursor runs project hooks (`<project>/.cursor/hooks.json`) from the project root, but user hooks (`~/.cursor/hooks.json`) from `~/.cursor/`. claw-hooks resolves `condition = { file_exists = "Cargo.toml" }`, the `.claw-hooks.toml` lookup, and each hook's own working directory from that directory, so a user-level registration makes every project-type condition fail silently — and a hook without a condition (a `git-sc` auto-commit, say) runs in your Cursor config directory instead of the repository.
 
+To format files after Tab completions too, register the same command under `afterTabFileEdit`.
+
 > **Post-edit diagnostics can't be returned to Cursor.** `afterFileEdit` has no documented output schema, so formatters still rewrite files but linter text has nowhere to go. Run project-wide lint as a `stop` hook when you need the diagnostics — those come back through `followup_message`.
 
 Cursor's official hooks page now redirects to [Agents Window hooks](https://docs.grok.com/build/agents-window/hooks) in the Grok Build documentation. The Agents Window reads the same `.cursor/hooks.json` with the same camelCase event names, so use this section for it. For Grok's terminal UI, see [Grok CLI](#grok-cli).
@@ -145,7 +147,7 @@ Notes:
 
 ## Codex CLI
 
-Add to `~/.codex/hooks.json` (user):
+Register the hooks once in `$CODEX_HOME/hooks.json` (usually `~/.codex/hooks.json`) or in a trusted project's `.codex/hooks.json`. Codex runs matches from both files, so duplicate registration can run a formatter or Stop command twice. Open [`/hooks`](https://learn.chatgpt.com/docs/hooks#review-and-trust-hooks) to review and trust new or changed definitions before using them.
 
 ```json
 {

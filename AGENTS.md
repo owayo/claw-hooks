@@ -185,7 +185,9 @@ make run ARGS="version"  # Show version
 ## Testing Guidelines
 
 - 保存後フックでは成功と失敗の両方で副作用を確認する。Claude Code の組み込み編集ツールが返す空でない文字列の `tool_response` と、Antigravity の空でない `error` は失敗を示す。どちらも通知や formatter を実行しない。
-- Codex・Grok・Devin の `apply_patch` は移動と削除を反映し、最後に残るパスだけを重複なく扱う。削除後の再追加も検査する。
+- Codex・Grok・Devin の `apply_patch` は移動と削除を反映し、最後に残るパスだけを重複なく扱う。削除後の再追加と、先頭の `./`・途中の `.`・連続する区切り文字の表記差も検査する。比較にファイルの存在を必要としないこと。
+- Stop フックを全件削除した場合も、継続中の停止と次の初回停止の両方で古い再試行の予定が消えることを確かめる。`CLAW_HOOKS_STOP_ACTIVE` は値を文字列に変換せず、存在だけで判定する。
+- 拡張子フックが失敗して集計行だけを返した場合は、他の診断と連結しても失敗が残ることを検査する。Ruff の見出しをまとめる場合は、ファイル・診断・ツールの境界と各修正の位置、差分を保つ。
 - 出力の圧縮では `./...` などのパス指定を保持する。件数が 2 桁から 1 桁に変わるときも、実際に省略する件数で表示の長さを求める。
 - Unit tests in same file with `#[cfg(test)]` module
 - Integration tests in `tests/` directory

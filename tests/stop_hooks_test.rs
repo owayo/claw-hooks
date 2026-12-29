@@ -415,6 +415,60 @@ fn test_claude_gate_failure_blocks_and_retry_after_fix_starts_skipped_stage() {
 }
 
 #[test]
+fn test_removing_all_stop_hooks_discards_the_pending_retry() {
+    for continuing in [true, false] {
+        let fx = Fixture::new();
+        let config = fx.gate_config("echo failed");
+        let empty = fx.write_config("empty.toml", "");
+        let stop = |path: &Path, active| {
+            let (stdout, stderr, code) =
+                fx.run("claude", path, &claude_stop("removed", active), &[]);
+            assert_eq!(code, 0, "{stderr}");
+            parse(&stdout)
+        };
+        assert_eq!(stop(&config, false)["decision"], "block");
+        assert_eq!(fx.retry_records().len(), 1);
+
+        // 継続中の停止では設定変更を知らせ、別ターンの初回停止では黙って破棄する。
+        let answer = stop(&empty, continuing);
+        if continuing {
+            assert_eq!(
+                answer,
+                serde_json::json!({
+                    "systemMessage": "claw-hooks: the stop hook configuration changed after the failed stop, so the scheduled retry was skipped. Later stages were not run."
+                })
+            );
+        } else {
+            assert_eq!(answer, serde_json::json!({}));
+        }
+        assert!(fx.retry_records().is_empty());
+        // 設定を戻しても、前の予定で検査や後続の処理を起動しない。
+        fx.fix();
+        assert_eq!(stop(&config, true), serde_json::json!({}));
+        assert_eq!(fx.checks(), 1);
+        fx.assert_effects_settled(0);
+    }
+}
+
+#[test]
+fn test_stop_active_env_only_checks_presence() {
+    let fx = Fixture::new();
+    let config = fx.gate_config("echo failed");
+    // Unix の環境変数は UTF-8 とは限らない。親プロセスの環境は書き換えない。
+    let mut command = Command::new("/bin/sh");
+    command
+        .arg("-c")
+        .arg(r#"export CLAW_HOOKS_STOP_ACTIVE="$(printf '\377')"; exec "$1" hook --config "$2""#)
+        .arg("parent")
+        .arg(env!("CARGO_BIN_EXE_claw-hooks"))
+        .arg(config);
+    let (stdout, stderr, code) = fx.execute(command, &claude_stop("active", false), &[]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(parse(&stdout), serde_json::json!({}));
+    assert_eq!(fx.checks(), 0);
+}
+
+#[test]
 fn test_claude_retry_failure_returns_system_message_without_block() {
     let fx = Fixture::new();
     let config = fx.gate_config("echo gate-check-failed >&2");

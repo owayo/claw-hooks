@@ -2286,6 +2286,14 @@ impl FormatAdapter {
     }
 
     fn extract_apply_patch_paths(command: &str) -> Vec<String> {
+        // 比較だけを Path に任せ、フックにはパッチ中の表記をそのまま渡す。
+        // Path は連続する区切りと途中の「.」を無視するが、先頭の「.」は区別する。
+        // 削除済みのパスも比較するため、実ファイルの参照や「..」の解決はしない。
+        fn key(path: &str) -> &std::path::Path {
+            let path = std::path::Path::new(path);
+            path.strip_prefix(".").unwrap_or(path)
+        }
+
         // パッチ全体が適用された後にフックが動く。途中で更新しても、最後に削除・移動した
         // パスには実行しない。空いた位置を詰めず、他のファイルの順序と添字を保つ。
         let mut paths: Vec<Option<&str>> = Vec::new();
@@ -2300,7 +2308,7 @@ impl FormatAdapter {
                 let path = path.trim();
                 last_path = (!path.is_empty()).then_some(path);
                 if let Some(path) = last_path {
-                    positions.entry(path).or_insert_with(|| {
+                    positions.entry(key(path)).or_insert_with(|| {
                         paths.push(Some(path));
                         paths.len() - 1
                     });
@@ -2309,16 +2317,16 @@ impl FormatAdapter {
                 let path = path.trim();
                 if let Some(source) = last_path.take()
                     && !path.is_empty()
-                    && let Some(index) = positions.remove(source)
+                    && let Some(index) = positions.remove(key(source))
                 {
                     paths[index] = None;
-                    positions.entry(path).or_insert_with(|| {
+                    positions.entry(key(path)).or_insert_with(|| {
                         paths[index] = Some(path);
                         index
                     });
                 }
             } else if let Some(path) = line.strip_prefix("*** Delete File: ") {
-                if let Some(index) = positions.remove(path.trim()) {
+                if let Some(index) = positions.remove(key(path.trim())) {
                     paths[index] = None;
                 }
                 last_path = None;
@@ -5139,6 +5147,18 @@ mod tests {
              *** Move to: c.rs\n*** Delete File: a.rs\n*** Delete File: c.rs\n*** End Patch\n",
         );
         assert!(paths.is_empty());
+    }
+
+    #[test]
+    fn test_patch_keeps_original_names_and_readded_paths() {
+        let paths = FormatAdapter::extract_apply_patch_paths(
+            "*** Begin Patch\n*** Add File: ./a.rs\n*** Delete File: a.rs\n\
+             *** Add File: b.rs\n*** Add File: a.rs\n*** Update File: ././a.rs\n\
+             *** Update File: dir/../a.rs\n*** Add File: ./日本 語.rs\n\
+             *** Update File: 日本 語.rs\n*** End Patch\n",
+        );
+        // 親ディレクトリを含むパスは後段の検証対象なので、他のパスに吸収しない。
+        assert_eq!(paths, ["b.rs", "a.rs", "dir/../a.rs", "./日本 語.rs"]);
     }
 
     #[test]

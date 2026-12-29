@@ -61,11 +61,11 @@ impl FilterChain {
             )));
         }
 
+        let nano_buddy = cfg!(target_os = "macos") && config.nano_buddy;
         // 拡張子フックフィルターを追加。
         // 見つからないコマンドの通知を「セッションにつき 1 回」にするため、状態の置き場所と
         // エージェントの識別子（セッション ID の名前空間）を渡す。
         if !config.extension_hooks.is_empty() {
-            let nano_buddy = cfg!(target_os = "macos") && config.nano_buddy;
             filters.push(Box::new(
                 ExtensionHookFilter::new(
                     config.extension_hooks.clone(),
@@ -77,10 +77,9 @@ impl FilterChain {
             ));
         }
 
-        // ストップフックフィルターを追加。
-        // 失敗した stage の再試行を次の停止へ引き継ぐため、状態の置き場所とエージェントの性質を渡す。
-        if !config.stop_hooks.is_empty() {
-            let nano_buddy = cfg!(target_os = "macos") && config.nano_buddy;
+        // 設定から最後のコマンドを外した場合も、前回の再試行の予定を破棄する。
+        // 停止通知だけを有効にした場合も、同じループ防止とセッション判定を通す。
+        if !config.stop_hooks.is_empty() || agent.stop_retry || nano_buddy {
             filters.push(Box::new(
                 StopHookFilter::new(config.stop_hooks.clone(), nano_buddy, config.hook_timeout)
                     .with_output_max_length(config.output_max_length)
@@ -89,7 +88,7 @@ impl FilterChain {
         }
 
         // サブエージェントフィルターを追加（SubagentStart/SubagentStop用のNanoBuddy通知）
-        if cfg!(target_os = "macos") && config.nano_buddy {
+        if nano_buddy {
             filters.push(Box::new(SubagentFilter::new()));
         }
 
@@ -236,6 +235,21 @@ mod tests {
         };
         let decision = chain.execute(&input);
         assert!(matches!(decision, Decision::Allow { .. }));
+    }
+
+    #[test]
+    fn test_notification_only_stop_does_not_require_commands() {
+        let config = Config {
+            nano_buddy: true,
+            ..Config::default()
+        };
+        // 通知自体は送らず、再試行のないエージェントでも停止処理が登録されることを確かめる。
+        let chain = FilterChain::new(&config);
+        let has_stop = chain
+            .filters
+            .iter()
+            .any(|f| f.priority() == super::super::priority::STOP);
+        assert_eq!(has_stop, cfg!(target_os = "macos"));
     }
 
     #[test]

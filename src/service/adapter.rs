@@ -1773,10 +1773,8 @@ struct CursorFileEditInput {
 struct CursorStopInput {
     /// 停止状態: "completed", "aborted", "error"。
     ///
-    /// claw-hooks はこの値を判定に一切使わない（stop hook の実行可否は `loop_count` と
-    /// 設定側の条件だけで決まる）ため、必須にしない。Cursor の `stop` はパースエラーを
-    /// `{}` + exit 0 に倒す（ブロックすると再投入ループになる）ので、ここを必須にすると
-    /// フィールド 1 つの欠落で **エラー表示なしに全 stop hook が沈黙する**。
+    /// 中断とエラーを明示した停止では再試行を取り消す。
+    /// このフィールドを送らないクライアントでは従来どおり通常の停止として扱う。
     #[serde(default)]
     status: Option<String>,
     /// この会話で発生した自動フォローアップ回数

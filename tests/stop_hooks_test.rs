@@ -569,6 +569,61 @@ fn test_codex_retry_failure_returns_system_message_without_block() {
 }
 
 #[test]
+fn test_cursor_interrupted_stop_does_not_request_a_followup() {
+    let fx = Fixture::new();
+    let config = fx.gate_config("echo failed");
+    for status in ["aborted", "error"] {
+        let input = serde_json::json!({
+            "hook_event_name": "stop",
+            "conversation_id": "interrupted",
+            "status": status,
+            "loop_count": 0,
+        });
+        let (stdout, stderr, code) = fx.run("cursor", &config, &input.to_string(), &[]);
+        assert_eq!(code, 0, "{stderr}");
+        assert_eq!(parse(&stdout), serde_json::json!({}), "{status}");
+        assert_eq!(fx.checks(), 0);
+        assert!(fx.retry_records().is_empty());
+    }
+
+    // status を送らない版でも、通常の停止では検査を続ける。
+    let (stdout, _, _) = fx.run("cursor", &config, r#"{"hook_event_name":"stop"}"#, &[]);
+    assert!(parse(&stdout)["followup_message"].is_string());
+    assert_eq!(fx.checks(), 1);
+}
+
+#[test]
+fn test_cursor_interruption_discards_only_its_own_pending_retry() {
+    for status in ["aborted", "error"] {
+        let fx = Fixture::new();
+        let config = fx.gate_config("echo failed");
+        let stop = |input: &str| {
+            let (stdout, stderr, code) = fx.run("cursor", &config, input, &[]);
+            assert_eq!(code, 0, "{stderr}");
+            parse(&stdout)
+        };
+        for id in ["interrupted", "other"] {
+            assert!(stop(&cursor_stop(id, 0))["followup_message"].is_string());
+        }
+        assert_eq!(fx.retry_records().len(), 2);
+        fx.fix();
+
+        // 検査が通るようになっても、中断した会話の後続ステージを開始しない。
+        let mut input = parse(&cursor_stop("interrupted", 1));
+        input["status"] = status.into();
+        assert_eq!(stop(&input.to_string()), serde_json::json!({}));
+        assert_eq!(fx.checks(), 2, "{status}");
+        assert_eq!(fx.retry_records().len(), 1);
+        assert_eq!(stop(&cursor_stop("interrupted", 1)), serde_json::json!({}));
+        assert_eq!(fx.checks(), 2);
+        assert_eq!(stop(&cursor_stop("other", 1)), serde_json::json!({}));
+        assert_eq!(fx.checks(), 3);
+        assert!(fx.wait_for_effects(1));
+        fx.assert_effects_settled(1);
+    }
+}
+
+#[test]
 fn test_cursor_retries_once_at_loop_count_one() {
     // Cursor: loop_count = 1 + 予定あり → 再試行、loop_count = 2 → 何も実行しない
     let fx = Fixture::new();

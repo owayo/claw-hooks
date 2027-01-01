@@ -750,52 +750,53 @@ fn is_explanation_line(line: &str) -> bool {
 ///
 /// ルール:
 /// - 各行の行頭語が進捗系ホワイトリストに含まれる連続ランを対象にする
-/// - 4行以上連続した場合、最初の3行のみ残し、4行目以降を要約行で置換する
-///   - ラン全体が同一語なら `... (and N more lines starting with "<word>")`
-///   - 複数の進捗語が混在するなら `... (and N more progress lines)`
+/// - 先頭 3 行を残し、4 行目以降は文字数が減るときだけ要約する。
+///   短い進捗行を長い要約に置き換えると、文字数制限で直後の診断が消える。
 fn collapse_repeated_prefix_lines(lines: Vec<String>) -> Vec<String> {
     let mut result: Vec<String> = Vec::with_capacity(lines.len());
-    let mut idx = 0;
-    while idx < lines.len() {
-        let Some(first_word) = leading_progress_prefix(&lines[idx]) else {
-            result.push(lines[idx].clone());
-            idx += 1;
+    let mut lines = lines.into_iter();
+    while let Some(first) = lines.next() {
+        let Some(first_word) = leading_progress_prefix(&first) else {
+            result.push(first);
             continue;
         };
 
-        // 行頭語が進捗系ホワイトリストに含まれる行が続く限りランを伸ばす。
-        // 進捗語が異なっても（Compiling/Checking など）同一ランに含める。
-        let mut run_end = idx + 1;
-        let mut single_word = true;
-        while run_end < lines.len() {
-            let Some(word) = leading_progress_prefix(&lines[run_end]) else {
-                break;
-            };
+        let mut kind = first_word;
+        let mut following = 0usize;
+        for word in lines
+            .as_slice()
+            .iter()
+            .map_while(|s| leading_progress_prefix(s))
+        {
             if word != first_word {
-                single_word = false;
+                kind = "progress";
             }
-            run_end += 1;
+            following += 1;
         }
 
-        let run_len = run_end - idx;
-        if run_len >= 4 {
-            // 最初の3行を残し、4行目以降を集約行で置換する。
-            result.extend(lines[idx..idx + 3].iter().cloned());
-            let extra = run_len - 3;
-            if single_word {
-                result.push(format!(
-                    "... (and {} more lines starting with \"{}\")",
-                    extra, first_word
-                ));
-            } else {
-                result.push(format!("... (and {extra} more progress lines)"));
-            }
+        // 先頭行と続く最大 2 行を移し、残りだけを要約と比較する。
+        let keep = following.min(2);
+        let summary = progress_summary(kind, &lines.as_slice()[keep..following]);
+        result.push(first);
+        if let Some(summary) = summary {
+            result.extend(lines.by_ref().take(keep));
+            lines.by_ref().take(following - keep).for_each(drop);
+            result.push(summary);
         } else {
-            result.extend(lines[idx..run_end].iter().cloned());
+            result.extend(lines.by_ref().take(following));
         }
-        idx = run_end;
     }
     result
+}
+
+fn progress_summary(kind: &str, omitted: &[String]) -> Option<String> {
+    let count = omitted.len();
+    let separators = count.checked_sub(1)?;
+    let unit = if count == 1 { "line" } else { "lines" };
+    let summary = format!("... (+{count} {kind} {unit})");
+    // output_max_length と同じ文字数で比較し、元の行間にある改行も数える。
+    let original = omitted.iter().map(|s| s.chars().count()).sum::<usize>() + separators;
+    (summary.chars().count() < original).then_some(summary)
 }
 
 /// 行頭の集約対象となる「進捗系の単語」を返す。
@@ -2927,10 +2928,7 @@ mod tests {
             blocking_count, 3,
             "only first 3 Blocking lines kept: {result}"
         );
-        assert!(
-            result.contains("and 2 more lines starting with \"Blocking\""),
-            "{result}"
-        );
+        assert!(result.contains("+2 Blocking lines"), "{result}");
         assert!(result.contains("error: build failed"), "{result}");
     }
 
@@ -3161,11 +3159,32 @@ undocumented-public-module: Missing docstring in public module\n\
         assert_eq!(result[0], "Compiling foo v1.0.0");
         assert_eq!(result[1], "Compiling bar v2.0.0");
         assert_eq!(result[2], "Compiling baz v3.0.0");
-        assert_eq!(
-            result[3],
-            "... (and 2 more lines starting with \"Compiling\")"
-        );
+        assert_eq!(result[3], "... (+2 Compiling lines)");
         assert_eq!(result[4], "error: failed");
+    }
+
+    #[test]
+    fn test_progress_summary_must_save_characters_including_newlines() {
+        let summary = "... (+1 Building line)";
+        let prefix = "Building ";
+        let n = summary.len() - prefix.len();
+        // UTF-8 のバイト数だけ長くても、同じ文字数なら具体的な進捗を残す。
+        for size in [n - 1, n, n + 1] {
+            let line = format!("{prefix}{}", "語".repeat(size));
+            let input = format!("Building a\nBuilding b\nBuilding c\n{line}\nerror: failed");
+            let expected = if size > n {
+                input.replace(&line, summary)
+            } else {
+                input.clone()
+            };
+            assert_eq!(normalize_lint_output(&input), expected);
+        }
+        // 省く 2 行の本文だけなら同じ長さで、改行の分だけ短くなる。
+        let lines = ["Building aa".to_owned(), "Building bbb".to_owned()];
+        assert_eq!(
+            progress_summary("Building", &lines).as_deref(),
+            Some("... (+2 Building lines)")
+        );
     }
 
     #[test]
@@ -3201,7 +3220,7 @@ undocumented-public-module: Missing docstring in public module\n\
         assert_eq!(result[1], "Downloading bar");
         assert_eq!(result[2], "Checking baz");
         // 混在ランは汎用メッセージで要約する
-        assert_eq!(result[3], "... (and 2 more progress lines)");
+        assert_eq!(result[3], "... (+2 progress lines)");
         assert_eq!(result[4], "error: failed");
     }
 
@@ -3245,7 +3264,7 @@ undocumented-public-module: Missing docstring in public module\n\
         assert!(result.contains("Compiling clang-sys"));
         assert!(result.contains("Compiling prettyplease"));
         // 4行目以降は集約
-        assert!(result.contains("... (and 2 more lines starting with \"Compiling\")"));
+        assert!(result.contains("... (+2 Compiling lines)"));
         // エラー行は維持
         assert!(result.contains("error: failed to run custom build command"));
     }
@@ -3594,10 +3613,7 @@ undocumented-public-module: Missing docstring in public module\n\
         ];
         let result = collapse_repeated_prefix_lines(lines);
         assert_eq!(result.len(), 4);
-        assert_eq!(
-            result[3],
-            "... (and 3 more lines starting with \"Building\")"
-        );
+        assert_eq!(result[3], "... (+3 Building lines)");
     }
 
     #[test]
@@ -3649,7 +3665,7 @@ undocumented-public-module: Missing docstring in public module\n\
         let result = normalize_lint_output(input);
         assert!(result.contains("Compiling a v1.0"));
         assert!(result.contains("Compiling c v1.0"));
-        assert!(result.contains("and 2 more lines starting with \"Compiling\""));
+        assert!(result.contains("+2 Compiling lines"));
         // 4・5 行目の生テキストは集約される
         assert!(!result.contains("Compiling d v1.0"));
         assert!(!result.contains("Compiling e v1.0"));
@@ -3666,7 +3682,7 @@ undocumented-public-module: Missing docstring in public module\n\
         assert!(result.contains("Checking cfg-if v1.0"));
         assert!(result.contains("Compiling quote v1.0"));
         // 混在ランは汎用メッセージで要約
-        assert!(result.contains("and 2 more progress lines"));
+        assert!(result.contains("+2 progress lines"));
         // 4・5 行目の生テキストは集約される
         assert!(!result.contains("Checking bytes v1.0"));
         assert!(!result.contains("Compiling serde v1.0"));

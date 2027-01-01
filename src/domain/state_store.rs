@@ -44,6 +44,20 @@ pub struct StateStore {
     root: Option<PathBuf>,
 }
 
+/// 読み手が確保した一時ファイル。後から同じキーで発行された記録には触れない。
+struct ClaimedRecord(PathBuf);
+
+impl Drop for ClaimedRecord {
+    fn drop(&mut self) {
+        if let Err(e) = fs::remove_file(&self.0) {
+            debug!(
+                "state store: failed to remove a claimed record ({:?})",
+                e.kind()
+            );
+        }
+    }
+}
+
 impl StateStore {
     /// ユーザーのキャッシュディレクトリ（`dirs::cache_dir()/claw-hooks`）を使う。
     ///
@@ -155,24 +169,38 @@ impl StateStore {
 
     /// `kind` のディレクトリからキーの記録を取り出して消す。取り出せたら内容を返す。
     ///
-    /// 同じ記録を複数のプロセスが同時に取り出そうとしても、削除に成功した 1 つだけが
-    /// 内容を受け取る（他は `None`）。読めても消せなかった場合は `None` を返す
-    /// （取り出したと見なすと、同じ記録を別のプロセスも使えてしまうため）。
+    /// 同じ記録を受け取れるのは、読み取り前に rename で確保した 1 プロセスだけ。
+    /// 読んでから元のパスを消すと、途中で別のプロセスが発行した次の記録まで消してしまう。
     pub fn take(&self, kind: &str, key: &str) -> Option<Vec<u8>> {
+        let record = self.claim_record(kind, key)?;
+        fs::read(&record.0).ok()
+    }
+
+    fn claim_record(&self, kind: &str, key: &str) -> Option<ClaimedRecord> {
         let dir = self.kind_dir(kind, false)?;
         let path = dir.join(key);
-        let metadata = fs::symlink_metadata(&path).ok()?;
-        if !metadata.is_file() {
+        if !fs::symlink_metadata(&path).ok()?.is_file() {
             return None;
         }
-        let contents = fs::read(&path).ok()?;
-        match fs::remove_file(&path) {
-            Ok(()) => Some(contents),
-            Err(e) => {
-                debug!("state store: failed to remove a record ({:?})", e.kind());
-                None
+
+        // put と異なるキーで既存の掃除対象と同じ一時名を作る。PID 再利用時の残骸や
+        // 同一プロセスの別の読み手を上書きしないよう、空き名を予約してから移す。
+        for slot in 0..8 {
+            let temp_key = Self::key(&["take", key, &slot.to_string()]);
+            let temp = dir.join(format!("{temp_key}.tmp-{}", std::process::id()));
+            match fs::File::create_new(&temp) {
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(_) => return None,
             }
+            let record = ClaimedRecord(temp);
+            fs::rename(&path, &record.0).ok()?;
+            return fs::symlink_metadata(&record.0)
+                .ok()?
+                .is_file()
+                .then_some(record);
         }
+        None
     }
 
     /// `kind` のディレクトリからキーの記録を消す（無ければ何もしない）。
@@ -352,6 +380,39 @@ mod tests {
         );
         assert_eq!(store.take("records", &key).as_deref(), Some(&b"second"[..]));
         assert_eq!(store.take("records", &key), None, "取り出した記録は消える");
+    }
+
+    #[test]
+    fn test_claimed_record_does_not_consume_its_replacement() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = StateStore::at(dir.path());
+        let key = StateStore::key(&["session"]);
+        assert!(store.put("records", &key, b"first", DAY));
+
+        // 読み手が確保した直後に、別のターンが同じキーで次の記録を発行する。
+        let first = store.claim_record("records", &key).unwrap();
+        assert!(store.take("records", &key).is_none());
+        assert!(store.put("records", &key, b"second", DAY));
+        assert_eq!(fs::read(&first.0).unwrap(), b"first");
+        drop(first);
+        assert_eq!(store.take("records", &key).as_deref(), Some(&b"second"[..]));
+        assert_eq!(fs::read_dir(dir.path().join("records")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn test_claim_leaves_an_existing_temporary_file_alone() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = StateStore::at(dir.path());
+        let key = StateStore::key(&["session"]);
+        assert!(store.put("records", &key, b"next", DAY));
+        let temp_key = StateStore::key(&["take", &key, "0"]);
+        let temp = dir
+            .path()
+            .join("records")
+            .join(format!("{temp_key}.tmp-{}", std::process::id()));
+        fs::write(&temp, b"in progress").unwrap();
+        assert_eq!(store.take("records", &key).as_deref(), Some(&b"next"[..]));
+        assert_eq!(fs::read(temp).unwrap(), b"in progress");
     }
 
     #[test]

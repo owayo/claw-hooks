@@ -259,7 +259,7 @@ impl StopHookFilter {
     ///
     /// `stop_active` は環境変数 `CLAW_HOOKS_STOP_ACTIVE` があるか。claw-hooks の Stop フックが
     /// 起動したプロセスの中の停止なので、再試行を含めて何も実行しない（最優先）。
-    fn classify_stop(input: &HookInput, stop_active: bool) -> StopPhase {
+    fn classify_stop(&self, input: &HookInput, stop_active: bool) -> StopPhase {
         // クロスプロセス再帰ループ防止
         if stop_active {
             debug!(
@@ -274,6 +274,14 @@ impl StopHookFilter {
                 agent_message: None,
             };
         };
+        // Cursor は中断・エラーでも stop を送る。ここで検査が失敗すると、
+        // followup_message が次のユーザー入力になり、中断した作業が再開される。
+        if self.agent.id == "cursor"
+            && matches!(stop_input.status.as_deref(), Some("aborted" | "error"))
+        {
+            return StopPhase::Interrupted;
+        }
+
         // Cursor は stop_hook_active を持たず、代わりに loop_count
         // （stop hook 由来の自動フォローアップ発火回数、0 始まり）を送る。
         // 1 は初回の Block によるフォローアップ後の停止（Claude の stop_hook_active と対称で、
@@ -303,8 +311,15 @@ impl StopHookFilter {
             _ => StopSessionKind::Primary,
         };
 
-        match Self::classify_stop(input, stop_active) {
+        match self.classify_stop(input, stop_active) {
             StopPhase::Skip => Decision::allow(),
+            StopPhase::Interrupted => {
+                // 中断したターンの後続ステージを、別の継続時に起動しない。
+                if let Some(key) = self.retry_key(input, session_kind) {
+                    self.store.remove(RETRY_STATE_KIND, &key);
+                }
+                Decision::allow()
+            }
             StopPhase::First { agent_message } => {
                 self.execute_first_stop(input, session_kind, agent_message.as_deref())
             }
@@ -784,6 +799,8 @@ impl StopHookFilter {
 enum StopPhase {
     /// フックを一切実行しない。
     Skip,
+    /// 作業が完了しなかったため、フックは実行せず再試行の予定だけを消す。
+    Interrupted,
     /// 初回の停止: すべてのフックを実行する。
     First { agent_message: Option<String> },
     /// 継続中の停止（Stop の Block で作業を続けさせた後の停止）:
@@ -3603,14 +3620,14 @@ mod tests {
 
     #[test]
     fn test_classify_stop_phases() {
-        let phase = |input: &HookInput, stop_active: bool| match StopHookFilter::classify_stop(
-            input,
-            stop_active,
-        ) {
-            StopPhase::Skip => "skip",
-            StopPhase::First { .. } => "first",
-            StopPhase::Continuing { .. } => "continuing",
-        };
+        let filter = StopHookFilter::new(Vec::new(), false, 60);
+        let phase =
+            |input: &HookInput, stop_active: bool| match filter.classify_stop(input, stop_active) {
+                StopPhase::Skip => "skip",
+                StopPhase::Interrupted => "interrupted",
+                StopPhase::First { .. } => "first",
+                StopPhase::Continuing { .. } => "continuing",
+            };
         assert_eq!(phase(&stop_input_for(Some("s1"), false), false), "first");
         assert_eq!(
             phase(&stop_input_for(Some("s1"), true), false),
@@ -3621,6 +3638,29 @@ mod tests {
         assert_eq!(phase(&cursor_stop_input("c1", 1), false), "continuing");
         assert_eq!(phase(&cursor_stop_input("c1", 2), false), "skip");
         assert_eq!(phase(&cursor_stop_input("c1", 5), false), "skip");
+
+        // Antigravity も status に "error" を渡す。Cursor の中断扱いを適用しない。
+        let mut input = stop_input_for(Some("s1"), false);
+        let ToolInput::Stop(stop) = &mut input.tool_input else {
+            unreachable!();
+        };
+        stop.status = Some("error".into());
+        assert_eq!(phase(&input, false), "first");
+        let cursor = filter.with_state(
+            AgentProfile {
+                id: "cursor",
+                ..Default::default()
+            },
+            StateStore::disabled(),
+        );
+        assert!(matches!(
+            cursor.classify_stop(&input, false),
+            StopPhase::Interrupted
+        ));
+        assert!(matches!(
+            cursor.classify_stop(&input, true),
+            StopPhase::Skip
+        ));
     }
 
     #[test]

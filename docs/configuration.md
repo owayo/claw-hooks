@@ -400,6 +400,8 @@ The whole reason stays within `output_max_length` (1000 characters by default). 
 
 ### One Retry at the Next Stop
 
+If Cursor reports an aborted or failed turn (`status` is `aborted` or `error`), claw-hooks cancels the retry for that conversation. No stage runs, even if a check would now pass. This prevents a commit or an automatic follow-up after an interruption.
+
 After a block, the agent fixes the failures and stops again. That second stop is a *continuing* stop — `stop_hook_active: true` on Claude Code and Codex CLI, `stopHookActive: true` on Grok CLI, `loop_count` 1 on Cursor — where claw-hooks normally runs no stop hooks, because running them again could return another block and keep the agent going forever. Without an exception, the stages that were not run (a commit, say) would wait for the stop at the end of the next turn, even after the agent had fixed everything.
 
 So when a gating failure keeps hooks in later stages from running, claw-hooks schedules one retry for that continuing stop:

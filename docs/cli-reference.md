@@ -98,7 +98,7 @@ Uses the `hook_event_name` field for event detection:
 | `preToolUse` (any tool) | `tool_name` (a nonblank `tool_input.command` selects the command path, otherwise the event passes through) | PreToolUse + Bash |
 | `beforeShellExecution` | `command` | PreToolUse + Bash |
 | `afterFileEdit` / `afterTabFileEdit` | `file_path` / `filePath` | PostToolUse + Write |
-| `stop` | — (`loop_count` is read when present) | Stop |
+| `stop` | None. Reads `status` and `loop_count` when present | Stop |
 
 Unsupported Cursor events, including non-shell `preToolUse` tools, pass through as an empty object (`{}`) rather than `{"permission":"allow"}`. claw-hooks has not inspected them (`beforeReadFile`, `beforeMCPExecution`, `beforeTabFileRead`, `sessionStart`, `postToolUse`, …), so it has no basis for approving them, and some, such as `sessionStart`, define no `permission` field at all. Allowed commands return `{}` too, which leaves the decision to Cursor's own approval flow and to the other hooks. When several hooks answer, Cursor takes the strictest answer: any `deny` wins over `ask`, and `ask` over `allow`.
 
@@ -106,7 +106,9 @@ Blocks are returned as `{"permission":"deny", …}` on stdout with exit code `0`
 
 On `afterFileEdit`, `afterTabFileEdit`, and `stop`, a non-blank `conversation_id` is used as the session ID. It keys the once-per-session notice for a missing extension hook program and the stop hook retry. The other events keep no session ID, so on Cursor the `session_id` a command hook checker receives stays `null`.
 
-For `stop`, Cursor's `loop_count` field (how many automatic follow-ups the stop hooks have already triggered, starting at 0) plays the role `stop_hook_active` plays for Claude Code. At `0`, the stop hooks run as configured. At `1`, they are skipped, unless claw-hooks scheduled a retry at the previous stop because a gating hook failed and left later stages unrun; that retry then runs once and returns `{}` whatever it finds, never another `followup_message`. At `2` or higher, every stop hook is skipped. A failing lint therefore feeds back to the agent once instead of looping up to Cursor's `loop_limit` (see [Continuing Stops](#continuing-stops)).
+When Cursor sends `status: "aborted"` or `status: "error"`, claw-hooks returns `{}` with exit code 0. It skips stop hooks and the completion notification, cancels any pending retry for that `conversation_id`, and sends no follow-up. This takes precedence over `loop_count`. Clients that omit `status` keep the usual behavior.
+
+For a normal stop, Cursor's `loop_count` field (how many automatic follow-ups the stop hooks have already triggered, starting at 0) plays the role `stop_hook_active` plays for Claude Code. At `0`, the stop hooks run as configured. At `1`, they are skipped, unless claw-hooks scheduled a retry at the previous stop because a gating hook failed and left later stages unrun; that retry then runs once and returns `{}` whatever it finds, never another `followup_message`. At `2` or higher, every stop hook is skipped. A failing lint therefore feeds back to the agent once instead of looping up to Cursor's `loop_limit` (see [Continuing Stops](#continuing-stops)).
 
 Malformed `stop` payloads let the stop through (`{}` + exit `0`) instead of failing closed: a `followup_message` is auto-submitted as the next user message, so returning one for a payload claw-hooks could not parse would re-trigger the same failure forever. See [Fail-Closed Behavior](#fail-closed-behavior).
 
@@ -478,6 +480,6 @@ claw-hooks runs as one process per hook event, so the two things that must outli
 | `stop-retry/` | A gating stop hook failed and a retry was scheduled ([details](configuration.md#one-retry-at-the-next-stop)) | `{"version":1,"failed_stage":<stage>,"fingerprint":"<16 hex digits>"}` |
 
 - Each file is named by a 16-hex-digit hash (FNV-1a 64) of its key: a version tag, the agent, and the session ID, plus the program for a notice (and the working directory when the program is a relative path). Session IDs, paths and commands are never written out. The `fingerprint` is a hash of the `[[stop_hooks]]` configuration, so a retry is skipped when that configuration changed in between.
-- A retry record is deleted when the next continuing stop reads it, and at the next first stop of the same session. Writing a new record checks up to 1,000 directory entries and removes records older than 7 days. Only a key followed by `.tmp-` and a decimal process ID counts as a temporary record.
+- The next continuing stop claims a retry record by renaming it before reading it. Cleanup removes only the claimed file, so a newer record for the same session survives. The next first stop of that session clears any unused record. Writing a new record checks up to 1,000 directory entries and removes records older than 7 days. Only a key followed by `.tmp-` and a decimal process ID counts as a temporary record.
 - On Unix the directories are created with mode `0700`. claw-hooks leaves the state unused when the directory is a symbolic link or not a directory, or, on Unix, when another user owns it or the group or others can write to it. Missing-program notices are then returned on every edit, and no retry is scheduled.
 - The directory can be deleted at any time. A notice may then be shown once more, and a scheduled retry is dropped, which leaves the stages that were not run for the next turn's stop.

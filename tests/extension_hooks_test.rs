@@ -87,6 +87,25 @@ exit 1
 }
 
 #[test]
+fn test_short_progress_lines_do_not_push_out_the_diagnostic() {
+    let sandbox = Sandbox::new();
+    let source = sandbox.write_source("sample.rs");
+    let config = sandbox.write_config(
+        "output_max_length = 65\n[extension_hooks]\n\".rs\" = [\"sh lint.sh {file}\"]\n",
+    );
+    let body = "Building A\nBuilding B\nBuilding C\nBuilding D\nerror: real";
+    std::fs::write(
+        sandbox.path().join("lint.sh"),
+        format!("cat <<'EOF'\n{body}\nEOF\nexit 1\n"),
+    )
+    .unwrap();
+    assert_eq!(
+        sandbox.edit(&config, &source, None).unwrap(),
+        format!("[sh] {body}")
+    );
+}
+
+#[test]
 fn test_labeled_formatter_diff_preserves_blank_context_lines() {
     let sandbox = Sandbox::new();
     let source = sandbox.write_source("sample.rs");
